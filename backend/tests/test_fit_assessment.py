@@ -187,7 +187,7 @@ def test_evaluate_fit_returns_reuse_decision():
     assert result["fit_assessment"]["original_query"] == MOCK_SQL
     assert result["queries"] == [MOCK_SQL]
     assert result["matched"] is True
-    assert result["validation_status"] == "PRODUCTION_APPROVED"
+    assert result["validation_status"] == "VALIDATED"
     assert result["review_warnings"] == []
 
 
@@ -305,7 +305,7 @@ def test_evaluate_accepts_string_input_data_query():
     assert result is not None
     assert result["reuse_decision"] == "REUSE_INPUT_DATAQUERY"
     assert result["data_query"]["data_query_id"] is None
-    assert result["validation_status"] == "PRODUCTION_APPROVED"
+    assert result["validation_status"] == "VALIDATED"
 
 
 def test_evaluate_fit_with_string_query_params():

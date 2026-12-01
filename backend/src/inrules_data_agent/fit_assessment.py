@@ -216,7 +216,6 @@ def evaluate_input_data_query(
             original_query=original_query,
             input_dq=input_dq,
             business_meaning=business_meaning,
-            skip_validation=True,
         )
 
     if fit["verdict"] == "PARTIAL_FIT":
