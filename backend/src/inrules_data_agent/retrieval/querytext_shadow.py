@@ -583,37 +583,14 @@ def _load_querytext_rows_from_postgresql() -> tuple[StoredQueryText, ...]:
     return tuple(query for query, _ in corpus.values())
 
 
-def _with_catalog_fallback(loader, catalog_loader, postgresql_loader=None):
-    if _postgresql_groundtruth_dsn():
-        pg_loader = postgresql_loader or _load_reuse_corpus_from_postgresql
-        try:
-            return pg_loader()
-        except Exception as exc:
-            print(f"[dataquery_reuse] PostgreSQL groundtruth unavailable; falling back: {exc}")
-    path = _catalog_path()
-    try:
-        return catalog_loader(path)
-    except (DataQueryCatalogError, sqlite3.Error, OSError) as exc:
-        if path.is_file() or os.environ.get(_CATALOG_ENVIRONMENT_VARIABLE):
-            print(f"[dataquery_reuse] local SQLite catalog unavailable; using ClaimEngine: {exc}")
-        return loader()
-
-
 def load_querytext_rows() -> tuple[StoredQueryText, ...]:
-    """Load QueryText from the local catalog, falling back to ClaimEngine when needed."""
-    return _with_catalog_fallback(
-        _load_querytext_rows_from_claimengine,
-        _load_catalog_querytext_rows,
-        postgresql_loader=_load_querytext_rows_from_postgresql,
-    )
+    """Load QueryText rows from ClaimEngine SQL Server."""
+    return _load_querytext_rows_from_claimengine()
 
 
 def load_reuse_corpus() -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
-    """Load reuse templates locally first, preserving ClaimEngine fallback behavior."""
-    return _with_catalog_fallback(
-        _load_reuse_corpus_from_claimengine,
-        _load_catalog_reuse_corpus,
-    )
+    """Load reuse corpus from ClaimEngine SQL Server."""
+    return _load_reuse_corpus_from_claimengine()
 
 
 def write_reuse_catalog(
