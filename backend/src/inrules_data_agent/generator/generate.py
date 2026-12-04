@@ -1377,10 +1377,6 @@ def _call_configured_provider(
             raise EnvironmentError(
                 "ENVIRONMENT=LOCAL is not allowed inside Kubernetes"
             )
-        if state != "IL":
-            raise EnvironmentError(
-                "ENVIRONMENT=LOCAL supports IL query generation only"
-            )
         return _call_openai_legacy(
             business_meaning,
             ddl_context,
@@ -1412,7 +1408,7 @@ def _call_bedrock(
 ) -> str | None:
     state = str(jurisdiction or "").strip().upper()
     project = os.environ.get(f"BEDROCK_PROJECT_{state}")
-    if state not in {"IL", "MO"} or not project:
+    if not project:
         raise EnvironmentError(f"BEDROCK_PROJECT_{state} is not configured")
 
     model = os.environ.get("BEDROCK_MODEL", "openai.gpt-5.5")
