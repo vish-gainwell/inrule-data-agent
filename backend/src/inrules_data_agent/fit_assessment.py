@@ -77,10 +77,6 @@ def _build_llm_client(jurisdiction: str = "IL") -> tuple[OpenAI, str]:
             raise EnvironmentError(
                 "ENVIRONMENT=LOCAL is not allowed inside Kubernetes"
             )
-        if state != "IL":
-            raise EnvironmentError(
-                "ENVIRONMENT=LOCAL supports IL query generation only"
-            )
         api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
             raise EnvironmentError("OPENAI_API_KEY is not set")
@@ -100,7 +96,7 @@ def _build_llm_client(jurisdiction: str = "IL") -> tuple[OpenAI, str]:
         return OpenAI(**client_kwargs), model
 
     project = os.environ.get(f"BEDROCK_PROJECT_{state}")
-    if state not in {"IL", "MO"} or not project:
+    if not project:
         raise EnvironmentError(f"BEDROCK_PROJECT_{state} is not configured")
     model = os.environ.get("BEDROCK_MODEL", "openai.gpt-5.5")
     region = os.environ.get("BEDROCK_REGION", "us-east-1")
