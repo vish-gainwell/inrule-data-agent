@@ -1377,6 +1377,10 @@ def _call_configured_provider(
             raise EnvironmentError(
                 "ENVIRONMENT=LOCAL is not allowed inside Kubernetes"
             )
+        if state not in {"IL", "LA"}:
+            raise EnvironmentError(
+                f"ENVIRONMENT=LOCAL supports IL and LA only, not {state}"
+            )
         return _call_openai_legacy(
             business_meaning,
             ddl_context,
