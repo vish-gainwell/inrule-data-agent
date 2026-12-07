@@ -574,6 +574,7 @@ def generate_query_result_for_step(
             business_meaning,
             description=description,
             acceptance_criteria=acceptance_criteria,
+            jurisdiction=jurisdiction,
         )
         if not ddl_texts:
             print("[generate_queries_for_step] no DDL context selected")
@@ -1135,6 +1136,7 @@ def select_ddls(
     business_meaning: str,
     description: str | None = None,
     acceptance_criteria: str | list[str] | None = None,
+    jurisdiction: str = "IL",
 ) -> list[str]:
     """Retrieve relevant schemas, falling back safely to the packaged catalog.
 
@@ -1166,7 +1168,7 @@ def select_ddls(
             selected_live_tables.append(table_ref)
 
     for database, schema, table in selected_live_tables:
-        content = _read_live_schema_table(database, schema, table)
+        content = _read_live_schema_table(database, schema, table, jurisdiction)
         if content:
             ddl_texts.append(content)
 
@@ -1174,10 +1176,10 @@ def select_ddls(
 
 
 @lru_cache(maxsize=64)
-def _read_live_schema_table(database: str, schema: str, table: str) -> str | None:
+def _read_live_schema_table(database: str, schema: str, table: str, jurisdiction: str = "IL") -> str | None:
     try:
         pyodbc = _load_pyodbc()
-        with pyodbc.connect(_metadata_connection_string(), timeout=10) as conn:
+        with pyodbc.connect(_metadata_connection_string(jurisdiction), timeout=10) as conn:
             cursor = conn.cursor()
             rows = cursor.execute(
                 f"""
@@ -1220,33 +1222,10 @@ def _read_live_schema_table(database: str, schema: str, table: str) -> str | Non
     )
 
 
-def _metadata_connection_string() -> str:
-    hostname = os.environ.get("DB_HOSTNAME") or os.environ.get("hostname")
-    port = os.environ.get("DB_PORT") or os.environ.get("port") or "1433"
-    username = os.environ.get("DB_USERNAME") or os.environ.get("db_username")
-    password = os.environ.get("DB_PASSWORD") or os.environ.get("db_password")
-    trust = os.environ.get("DB_TRUST_SERVER_CERTIFICATE", "yes")
+def _metadata_connection_string(jurisdiction: str) -> str:
+    from ..app import _db_connection_string
 
-    missing = [
-        name
-        for name, value in {
-            "hostname": hostname,
-            "username": username,
-            "password": password,
-        }.items()
-        if not value
-    ]
-    if missing:
-        raise RuntimeError(f"Missing database environment variables: {', '.join(missing)}")
-
-    return (
-        "DRIVER={ODBC Driver 18 for SQL Server};"
-        f"SERVER={hostname},{port};"
-        "DATABASE=master;"
-        f"UID={username};"
-        f"PWD={password};"
-        f"TrustServerCertificate={trust};"
-    )
+    return _db_connection_string(jurisdiction)
 
 
 def _format_column_type(data_type, char_max, precision, scale) -> str:

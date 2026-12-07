@@ -59,6 +59,7 @@ class BulkGenerateQueriesRequest(BaseModel):
 class ExecuteQueryRequest(BaseModel):
     sql: str
     params: dict[str, str] = Field(default_factory=dict)
+    jurisdiction: Literal["IL", "MO", "LA"] = "IL"
 
 
 _CRITERION_REF_RE = re.compile(r"(?:acceptance\s+criteria|AC)?\s*(\d+)", re.IGNORECASE)
@@ -171,7 +172,7 @@ def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str
     reuse_corpus_error = None
     if reuse_matching_enabled():
         try:
-            reuse_corpus = load_reuse_corpus()
+            reuse_corpus = load_reuse_corpus(request.jurisdiction)
         except Exception as exc:
             reuse_corpus_error = str(exc)
             print(f"[dataquery_reuse] corpus lookup failed; reuse skipped: {exc}")
@@ -396,34 +397,48 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def _db_connection_string() -> str:
-    # Use DB_-prefixed keys to avoid shadowing Windows built-in env vars
-    # (USERNAME, HOSTNAME, etc.) which load_dotenv() won't override by default.
-    hostname = os.environ.get("DB_HOSTNAME") or os.environ.get("hostname")
-    port = os.environ.get("DB_PORT") or os.environ.get("port") or "1433"
-    username = os.environ.get("DB_USERNAME") or os.environ.get("db_username")
-    password = os.environ.get("DB_PASSWORD") or os.environ.get("db_password")
+def _resolve_db_vars(jurisdiction: str) -> dict[str, str]:
+    """Resolve DB connection vars from ``{STATE}_GROUNDTRUTH_SQL_*`` env vars."""
+    prefix = f"{jurisdiction.strip().upper()}_GROUNDTRUTH_SQL"
+    hostname = os.environ.get(f"{prefix}_HOST", "").strip()
+    port = os.environ.get(f"{prefix}_PORT", "").strip() or "1433"
+    username = os.environ.get(f"{prefix}_USERNAME", "").strip()
+    password = os.environ.get(f"{prefix}_PASSWORD", "")
+    database = os.environ.get(f"{prefix}_DATABASE", "").strip()
     trust = os.environ.get("DB_TRUST_SERVER_CERTIFICATE", "yes")
 
     missing = [
         name
         for name, value in {
-            "hostname": hostname,
-            "username": username,
-            "password": password,
+            f"{prefix}_HOST": hostname,
+            f"{prefix}_USERNAME": username,
+            f"{prefix}_PASSWORD": password,
+            f"{prefix}_DATABASE": database,
         }.items()
         if not value
     ]
     if missing:
         raise RuntimeError(f"Missing database environment variables: {', '.join(missing)}")
 
+    return {
+        "hostname": hostname,
+        "port": port,
+        "username": username,
+        "password": password,
+        "database": database,
+        "trust": trust,
+    }
+
+
+def _db_connection_string(jurisdiction: str) -> str:
+    v = _resolve_db_vars(jurisdiction)
     return (
         "DRIVER={ODBC Driver 18 for SQL Server};"
-        f"SERVER={hostname},{port};"
-        "DATABASE=master;"
-        f"UID={username};"
-        f"PWD={password};"
-        f"TrustServerCertificate={trust};"
+        f"SERVER={v['hostname']},{v['port']};"
+        f"DATABASE={v['database']};"
+        f"UID={v['username']};"
+        f"PWD={v['password']};"
+        f"TrustServerCertificate={v['trust']};"
     )
 
 
@@ -467,7 +482,7 @@ def create_app() -> FastAPI:
         start = time.perf_counter()
         try:
             pyodbc = _load_pyodbc()
-            with pyodbc.connect(_db_connection_string(), timeout=30) as conn:
+            with pyodbc.connect(_db_connection_string(request.jurisdiction), timeout=30) as conn:
                 cursor = conn.cursor()
                 cursor.execute(sql)
                 columns = [col[0] for col in cursor.description or []]

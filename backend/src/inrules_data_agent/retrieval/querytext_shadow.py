@@ -295,28 +295,10 @@ class DataQueryCatalogError(RuntimeError):
     """The local catalog cannot safely be used for reuse validation."""
 
 
-def _connection_string() -> str:
-    hostname = os.environ.get("DB_HOSTNAME") or os.environ.get("hostname")
-    port = os.environ.get("DB_PORT") or os.environ.get("port") or "1433"
-    username = os.environ.get("DB_USERNAME") or os.environ.get("db_username")
-    password = os.environ.get("DB_PASSWORD") or os.environ.get("db_password")
-    trust = os.environ.get("DB_TRUST_SERVER_CERTIFICATE", "yes")
-    missing = [
-        name
-        for name, value in {
-            "hostname": hostname,
-            "username": username,
-            "password": password,
-        }.items()
-        if not value
-    ]
-    if missing:
-        raise RuntimeError(f"Missing database environment variables: {', '.join(missing)}")
-    return (
-        "DRIVER={ODBC Driver 18 for SQL Server};"
-        f"SERVER={hostname},{port};DATABASE=master;UID={username};PWD={password};"
-        f"TrustServerCertificate={trust};"
-    )
+def _connection_string(jurisdiction: str) -> str:
+    from ..app import _db_connection_string
+
+    return _db_connection_string(jurisdiction)
 
 
 def _catalog_path() -> Path:
@@ -392,9 +374,9 @@ def _load_catalog_querytext_rows(path: Path) -> tuple[StoredQueryText, ...]:
     return tuple(query for query, _ in corpus.values())
 
 
-def _load_querytext_rows_from_claimengine() -> tuple[StoredQueryText, ...]:
+def _load_querytext_rows_from_claimengine(jurisdiction: str) -> tuple[StoredQueryText, ...]:
     pyodbc = _load_pyodbc()
-    with pyodbc.connect(_connection_string(), timeout=15) as connection:
+    with pyodbc.connect(_connection_string(jurisdiction), timeout=15) as connection:
         rows = connection.cursor().execute(
             """
             SELECT DataQueryId, Name, DbId, QueryText
@@ -408,9 +390,9 @@ def _load_querytext_rows_from_claimengine() -> tuple[StoredQueryText, ...]:
     )
 
 
-def _load_reuse_corpus_from_claimengine() -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
+def _load_reuse_corpus_from_claimengine(jurisdiction: str) -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
     pyodbc = _load_pyodbc()
-    with pyodbc.connect(_connection_string(), timeout=15) as connection:
+    with pyodbc.connect(_connection_string(jurisdiction), timeout=15) as connection:
         cursor = connection.cursor()
         try:
             rows = cursor.execute(
@@ -583,14 +565,14 @@ def _load_querytext_rows_from_postgresql() -> tuple[StoredQueryText, ...]:
     return tuple(query for query, _ in corpus.values())
 
 
-def load_querytext_rows() -> tuple[StoredQueryText, ...]:
+def load_querytext_rows(jurisdiction: str) -> tuple[StoredQueryText, ...]:
     """Load QueryText rows from ClaimEngine SQL Server."""
-    return _load_querytext_rows_from_claimengine()
+    return _load_querytext_rows_from_claimengine(jurisdiction)
 
 
-def load_reuse_corpus() -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
+def load_reuse_corpus(jurisdiction: str) -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
     """Load reuse corpus from ClaimEngine SQL Server."""
-    return _load_reuse_corpus_from_claimengine()
+    return _load_reuse_corpus_from_claimengine(jurisdiction)
 
 
 def write_reuse_catalog(
