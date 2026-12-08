@@ -44,7 +44,7 @@ inrule-data-agent/
 | [uv](https://docs.astral.sh/uv/) | latest | Python package manager |
 | Node.js | 18+ | Frontend |
 | npm | 9+ | Frontend |
-| ODBC Driver 18 for SQL Server | — | DB connectivity (Windows/Linux) |
+| pymssql | 2.3+ | DB connectivity via FreeTDS (Windows/Linux) |
 | Docker Desktop | current | Optional local Qdrant hybrid schema retrieval |
 
 ---
@@ -265,6 +265,6 @@ The **Response JSON** tab on each card shows the raw backend response for debugg
 
 ## SQL Server connectivity notes
 
-- The backend requires **ODBC Driver 18 for SQL Server**
-- `TrustServerCertificate=yes` is required when the server uses a self-signed certificate
+- The backend uses **pymssql** (FreeTDS) for SQL Server connections, supporting both SQL authentication and Windows/NTLM authentication with domain-qualified usernames (e.g. `DOMAIN\user`)
 - `load_dotenv()` does **not** override existing OS environment variables — this is why `DB_`-prefixed keys are used instead of bare `USERNAME` / `PASSWORD`
+- The standalone Dockerfile installs `freetds-dev` for pymssql C extension compilation

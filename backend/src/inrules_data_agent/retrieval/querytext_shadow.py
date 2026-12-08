@@ -22,12 +22,6 @@ _DB_ID_DATABASE = {
 }
 
 
-def _load_pyodbc():
-    import pyodbc
-
-    return pyodbc
-
-
 @dataclass(frozen=True)
 class StoredQueryText:
     data_query_id: int
@@ -295,10 +289,10 @@ class DataQueryCatalogError(RuntimeError):
     """The local catalog cannot safely be used for reuse validation."""
 
 
-def _connection_string(jurisdiction: str) -> str:
-    from ..app import _db_connection_string
+def _db_connect(jurisdiction: str, *, timeout: int = 15):
+    from ..app import _db_connect as _app_db_connect
 
-    return _db_connection_string(jurisdiction)
+    return _app_db_connect(jurisdiction, timeout=timeout)
 
 
 def _catalog_path() -> Path:
@@ -375,15 +369,19 @@ def _load_catalog_querytext_rows(path: Path) -> tuple[StoredQueryText, ...]:
 
 
 def _load_querytext_rows_from_claimengine(jurisdiction: str) -> tuple[StoredQueryText, ...]:
-    pyodbc = _load_pyodbc()
-    with pyodbc.connect(_connection_string(jurisdiction), timeout=15) as connection:
-        rows = connection.cursor().execute(
+    conn = _db_connect(jurisdiction, timeout=15)
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
             """
             SELECT DataQueryId, Name, DbId, QueryText
             FROM [ClaimEngine].[dbo].[DataQuery]
             WHERE QueryType = 'select' AND QueryText IS NOT NULL
             """
-        ).fetchall()
+        )
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
     return tuple(
         StoredQueryText(int(row[0]), str(row[1]), int(row[2]), str(row[3]))
         for row in rows
@@ -391,11 +389,11 @@ def _load_querytext_rows_from_claimengine(jurisdiction: str) -> tuple[StoredQuer
 
 
 def _load_reuse_corpus_from_claimengine(jurisdiction: str) -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
-    pyodbc = _load_pyodbc()
-    with pyodbc.connect(_connection_string(jurisdiction), timeout=15) as connection:
-        cursor = connection.cursor()
+    conn = _db_connect(jurisdiction, timeout=15)
+    try:
+        cursor = conn.cursor()
         try:
-            rows = cursor.execute(
+            cursor.execute(
                 """
                 SELECT
                     dq.DataQueryId, dq.Name, dq.DbId, dq.QueryText,
@@ -410,13 +408,14 @@ def _load_reuse_corpus_from_claimengine(jurisdiction: str) -> dict[int, tuple[St
                 WHERE dq.QueryType = 'select' AND dq.QueryText IS NOT NULL
                 ORDER BY dq.DataQueryId, dpdq.Priority
                 """
-            ).fetchall()
-        except pyodbc.Error as exc:
+            )
+            rows = cursor.fetchall()
+        except Exception as exc:
             print(
                 "[dataquery_reuse] assignment metadata unavailable; "
                 f"matching against DataQuery templates only: {exc}"
             )
-            rows = cursor.execute(
+            cursor.execute(
                 """
                 SELECT
                     dq.DataQueryId, dq.Name, dq.DbId, dq.QueryText,
@@ -425,7 +424,10 @@ def _load_reuse_corpus_from_claimengine(jurisdiction: str) -> dict[int, tuple[St
                 WHERE dq.QueryType = 'select' AND dq.QueryText IS NOT NULL
                 ORDER BY dq.DataQueryId
                 """
-            ).fetchall()
+            )
+            rows = cursor.fetchall()
+    finally:
+        conn.close()
     corpus: dict[int, tuple[StoredQueryText, list[DataQueryAssignmentExample]]] = {}
     for row in rows:
         query = StoredQueryText(int(row[0]), str(row[1]), int(row[2]), str(row[3]))

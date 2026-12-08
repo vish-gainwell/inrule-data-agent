@@ -28,12 +28,6 @@ from ..semantic_query_hints import (
 load_dotenv(Path(__file__).resolve().parents[3] / ".env")
 
 
-def _load_pyodbc():
-    import pyodbc
-
-    return pyodbc
-
-
 _SCHEMA_DIR = Path(__file__).resolve().parent.parent / "schema"
 _IN_MEMORY_SCHEMA_DIR = Path(__file__).resolve().parent.parent / "in_memory_schema"
 
@@ -1178,10 +1172,12 @@ def select_ddls(
 @lru_cache(maxsize=64)
 def _read_live_schema_table(database: str, schema: str, table: str, jurisdiction: str = "IL") -> str | None:
     try:
-        pyodbc = _load_pyodbc()
-        with pyodbc.connect(_metadata_connection_string(jurisdiction), timeout=10) as conn:
+        from ..app import _db_connect
+
+        conn = _db_connect(jurisdiction, timeout=10)
+        try:
             cursor = conn.cursor()
-            rows = cursor.execute(
+            cursor.execute(
                 f"""
                 SELECT
                     COLUMN_NAME,
@@ -1192,12 +1188,14 @@ def _read_live_schema_table(database: str, schema: str, table: str, jurisdiction
                     IS_NULLABLE,
                     ORDINAL_POSITION
                 FROM [{database}].INFORMATION_SCHEMA.COLUMNS
-                WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+                WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
                 ORDER BY ORDINAL_POSITION
                 """,
-                schema,
-                table,
-            ).fetchall()
+                (schema, table),
+            )
+            rows = cursor.fetchall()
+        finally:
+            conn.close()
     except Exception as exc:
         print(f"[select_ddls] live schema lookup failed for {database}.{schema}.{table}: {exc}")
         return None
@@ -1220,12 +1218,6 @@ def _read_live_schema_table(database: str, schema: str, table: str, jurisdiction
         f"{columns}\n"
         ");"
     )
-
-
-def _metadata_connection_string(jurisdiction: str) -> str:
-    from ..app import _db_connection_string
-
-    return _db_connection_string(jurisdiction)
 
 
 def _format_column_type(data_type, char_max, precision, scale) -> str:
