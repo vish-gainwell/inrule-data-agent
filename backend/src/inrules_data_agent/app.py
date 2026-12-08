@@ -27,12 +27,6 @@ from .retrieval.querytext_shadow import (
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 
-def _load_pyodbc():
-    import pyodbc
-
-    return pyodbc
-
-
 class Step(BaseModel):
     step_number: int
     business_meaning: str
@@ -430,15 +424,17 @@ def _resolve_db_vars(jurisdiction: str) -> dict[str, str]:
     }
 
 
-def _db_connection_string(jurisdiction: str) -> str:
+def _db_connect(jurisdiction: str, *, timeout: int = 15):
+    import pymssql
+
     v = _resolve_db_vars(jurisdiction)
-    return (
-        "DRIVER={ODBC Driver 18 for SQL Server};"
-        f"SERVER={v['hostname']},{v['port']};"
-        f"DATABASE={v['database']};"
-        f"UID={v['username']};"
-        f"PWD={v['password']};"
-        f"TrustServerCertificate={v['trust']};"
+    return pymssql.connect(
+        server=v["hostname"],
+        port=int(v["port"]),
+        user=v["username"],
+        password=v["password"],
+        database=v["database"],
+        login_timeout=timeout,
     )
 
 
@@ -481,8 +477,8 @@ def create_app() -> FastAPI:
 
         start = time.perf_counter()
         try:
-            pyodbc = _load_pyodbc()
-            with pyodbc.connect(_db_connection_string(request.jurisdiction), timeout=30) as conn:
+            conn = _db_connect(request.jurisdiction, timeout=30)
+            try:
                 cursor = conn.cursor()
                 cursor.execute(sql)
                 columns = [col[0] for col in cursor.description or []]
@@ -490,6 +486,8 @@ def create_app() -> FastAPI:
                     [_json_safe(value) for value in row]
                     for row in cursor.fetchmany(500)
                 ]
+            finally:
+                conn.close()
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": str(exc)})
 

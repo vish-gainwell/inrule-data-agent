@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -440,14 +439,8 @@ def test_reuse_corpus_falls_back_to_templates_without_assignment_permissions(tmp
             return FakeCursor()
 
     with patch(
-        "inrules_data_agent.retrieval.querytext_shadow._load_pyodbc",
-        return_value=SimpleNamespace(
-            Error=PermissionDenied,
-            connect=lambda *args, **kwargs: FakeConnection(),
-        ),
-    ), patch(
-        "inrules_data_agent.retrieval.querytext_shadow._connection_string",
-        return_value="test",
+        "inrules_data_agent.retrieval.querytext_shadow._db_connect",
+        return_value=FakeConnection(),
     ):
         corpus = load_reuse_corpus("IL")
 
