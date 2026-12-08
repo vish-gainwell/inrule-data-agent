@@ -445,8 +445,9 @@ def _load_reuse_corpus_from_claimengine(jurisdiction: str) -> dict[int, tuple[St
     return {query_id: (query, tuple(examples)) for query_id, (query, examples) in corpus.items()}
 
 
-def _postgresql_groundtruth_dsn() -> str | None:
-    schema = os.environ.get("IL_GROUNDTRUTH_DATABASE_SCHEMA")
+def _postgresql_groundtruth_dsn(jurisdiction: str = "IL") -> str | None:
+    state = jurisdiction.strip().upper()
+    schema = os.environ.get(f"{state}_GROUNDTRUTH_DATABASE_SCHEMA")
     if not schema:
         return None
     url = os.environ.get("CLAIM_EDITS_DATABASE_URL", "")
@@ -458,13 +459,14 @@ def _postgresql_groundtruth_dsn() -> str | None:
     return url if url.startswith("postgresql://") else None
 
 
-def _load_reuse_corpus_from_postgresql() -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
+def _load_reuse_corpus_from_postgresql(jurisdiction: str = "IL") -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
     import psycopg2
 
-    dsn = _postgresql_groundtruth_dsn()
+    state = jurisdiction.strip().upper()
+    dsn = _postgresql_groundtruth_dsn(state)
     if not dsn:
-        raise EnvironmentError("PostgreSQL groundtruth connection not configured")
-    schema = os.environ["IL_GROUNDTRUTH_DATABASE_SCHEMA"]
+        raise EnvironmentError(f"PostgreSQL groundtruth connection not configured for {state}")
+    schema = os.environ[f"{state}_GROUNDTRUTH_DATABASE_SCHEMA"]
     with psycopg2.connect(dsn) as conn:
         conn.set_session(readonly=True)
         with conn.cursor() as cur:
@@ -560,8 +562,8 @@ def _load_reuse_corpus_from_postgresql() -> dict[int, tuple[StoredQueryText, tup
     return {query_id: (query, tuple(examples)) for query_id, (query, examples) in corpus.items()}
 
 
-def _load_querytext_rows_from_postgresql() -> tuple[StoredQueryText, ...]:
-    corpus = _load_reuse_corpus_from_postgresql()
+def _load_querytext_rows_from_postgresql(jurisdiction: str = "IL") -> tuple[StoredQueryText, ...]:
+    corpus = _load_reuse_corpus_from_postgresql(jurisdiction)
     return tuple(query for query, _ in corpus.values())
 
 
@@ -972,6 +974,7 @@ def propose_new_data_query(generated_sql: str) -> ProposedDataQuery:
 def find_reuse_match(
     generated_sql: str,
     corpus: dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]] | None = None,
+    jurisdiction: str = "IL",
 ) -> ReuseMatch | None:
     """Return an exact reusable generic DataQuery match and assignment evidence.
 
@@ -982,7 +985,7 @@ def find_reuse_match(
     target = extract_pattern(generated_sql)
     if target is None:
         return None
-    entries = load_reuse_corpus() if corpus is None else corpus
+    entries = load_reuse_corpus(jurisdiction) if corpus is None else corpus
     for query, examples in entries.values():
         candidate = extract_pattern(query.query_text, query.db_id)
         if candidate is None or candidate.tables != target.tables:

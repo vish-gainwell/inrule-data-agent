@@ -22,18 +22,22 @@ OUTPUT = ROOT / "Select_QueryText_Global_Inventory.xlsx"
 FRONTIER_DIR = BACKEND / "src" / "inrules_data_agent" / "in_memory_schema"
 
 
-def connection_string() -> str:
+def connection_string(jurisdiction: str = "IL") -> str:
     load_dotenv(ROOT / ".env")
-    hostname = os.environ.get("DB_HOSTNAME") or os.environ.get("hostname")
-    username = os.environ.get("DB_USERNAME") or os.environ.get("db_username")
-    password = os.environ.get("DB_PASSWORD") or os.environ.get("db_password")
-    port = os.environ.get("DB_PORT") or os.environ.get("port") or "1433"
+    prefix = f"{jurisdiction.strip().upper()}_GROUNDTRUTH_SQL"
+    hostname = os.environ.get(f"{prefix}_HOST", "").strip()
+    port = os.environ.get(f"{prefix}_PORT", "").strip() or "1433"
+    username = os.environ.get(f"{prefix}_USERNAME", "").strip()
+    password = os.environ.get(f"{prefix}_PASSWORD", "")
+    database = os.environ.get(f"{prefix}_DATABASE", "").strip()
     trust = os.environ.get("DB_TRUST_SERVER_CERTIFICATE", "yes")
-    if not hostname or not username or not password:
-        raise RuntimeError("ClaimEngine database credentials are not configured")
+    missing = [k for k, v in {f"{prefix}_HOST": hostname, f"{prefix}_USERNAME": username,
+               f"{prefix}_PASSWORD": password, f"{prefix}_DATABASE": database}.items() if not v]
+    if missing:
+        raise RuntimeError(f"Missing database environment variables: {', '.join(missing)}")
     return (
         "DRIVER={ODBC Driver 18 for SQL Server};"
-        f"SERVER={hostname},{port};DATABASE=master;UID={username};PWD={password};"
+        f"SERVER={hostname},{port};DATABASE={database};UID={username};PWD={password};"
         f"Encrypt=yes;TrustServerCertificate={trust}"
     )
 

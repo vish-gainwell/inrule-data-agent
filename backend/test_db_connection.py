@@ -35,23 +35,23 @@ def find_env() -> dict[str, str]:
     return {}
 
 
-def try_connect(env: dict[str, str]):
+def try_connect(env: dict[str, str], jurisdiction: str = "IL"):
     try:
         import pyodbc
     except ImportError:
         print("ERROR: pyodbc not installed. Run: uv add pyodbc")
         sys.exit(1)
 
-    # Support common .env key names
-    server   = env.get("hostname")    or env.get("DB_SERVER")   or env.get("SQL_SERVER")   or env.get("MSSQL_HOST")
-    database = env.get("database")    or env.get("DB_DATABASE") or env.get("SQL_DATABASE") or env.get("DB_NAME")
-    username = env.get("username")    or env.get("DB_USER")     or env.get("SQL_USER")     or env.get("DB_USERNAME")
-    password = env.get("password")    or env.get("DB_PASSWORD") or env.get("SQL_PASSWORD") or env.get("DB_PASS")
-    driver   = env.get("DB_DRIVER")   or "ODBC Driver 18 for SQL Server"
-    port     = env.get("port")        or env.get("DB_PORT")     or env.get("SQL_PORT")     or "1433"
-    trust_cert = env.get("DB_TRUST_SERVER_CERTIFICATE") or env.get("TRUST_SERVER_CERTIFICATE") or "no"
+    prefix = f"{jurisdiction.strip().upper()}_GROUNDTRUTH_SQL"
+    server   = env.get(f"{prefix}_HOST", "").strip()
+    port     = env.get(f"{prefix}_PORT", "").strip() or "1433"
+    database = env.get(f"{prefix}_DATABASE", "").strip()
+    username = env.get(f"{prefix}_USERNAME", "").strip()
+    password = env.get(f"{prefix}_PASSWORD", "")
+    driver   = env.get("DB_DRIVER") or "ODBC Driver 18 for SQL Server"
+    trust_cert = env.get("DB_TRUST_SERVER_CERTIFICATE") or "yes"
 
-    print("\n--- Connection parameters (values masked) ---")
+    print(f"\n--- Connection parameters for {jurisdiction} (values masked) ---")
     print(f"  Server  : {server}")
     print(f"  Database: {database}")
     print(f"  User    : {username}")
@@ -60,14 +60,11 @@ def try_connect(env: dict[str, str]):
     print(f"  Port    : {port}")
     print(f"  TrustServerCertificate: {trust_cert}")
 
-    missing = [k for k, v in [("server", server), ("database", database), ("username", username), ("password", password)] if not v]
+    missing = [k for k, v in {f"{prefix}_HOST": server, f"{prefix}_DATABASE": database,
+               f"{prefix}_USERNAME": username, f"{prefix}_PASSWORD": password}.items() if not v]
     if missing:
-        print(f"\nERROR: Missing env vars for: {missing}")
-        print("Expected keys (any of these work):")
-        print("  DB_SERVER / SQL_SERVER / MSSQL_HOST")
-        print("  DB_DATABASE / SQL_DATABASE / DB_NAME / MSSQL_DB")
-        print("  DB_USER / SQL_USER / DB_USERNAME / MSSQL_USER")
-        print("  DB_PASSWORD / SQL_PASSWORD / DB_PASS / MSSQL_PASS")
+        print(f"\nERROR: Missing env vars: {missing}")
+        print(f"Expected keys: {prefix}_HOST, {prefix}_PORT, {prefix}_DATABASE, {prefix}_USERNAME, {prefix}_PASSWORD")
         sys.exit(1)
 
     conn_str = (
@@ -111,5 +108,6 @@ if __name__ == "__main__":
         print("ERROR: No .env file found in this folder or parent folder.")
         sys.exit(1)
 
-    success = try_connect(env)
+    jurisdiction = sys.argv[1] if len(sys.argv) > 1 else "IL"
+    success = try_connect(env, jurisdiction)
     sys.exit(0 if success else 1)
