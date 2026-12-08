@@ -295,28 +295,10 @@ class DataQueryCatalogError(RuntimeError):
     """The local catalog cannot safely be used for reuse validation."""
 
 
-def _connection_string() -> str:
-    hostname = os.environ.get("DB_HOSTNAME") or os.environ.get("hostname")
-    port = os.environ.get("DB_PORT") or os.environ.get("port") or "1433"
-    username = os.environ.get("DB_USERNAME") or os.environ.get("db_username")
-    password = os.environ.get("DB_PASSWORD") or os.environ.get("db_password")
-    trust = os.environ.get("DB_TRUST_SERVER_CERTIFICATE", "yes")
-    missing = [
-        name
-        for name, value in {
-            "hostname": hostname,
-            "username": username,
-            "password": password,
-        }.items()
-        if not value
-    ]
-    if missing:
-        raise RuntimeError(f"Missing database environment variables: {', '.join(missing)}")
-    return (
-        "DRIVER={ODBC Driver 18 for SQL Server};"
-        f"SERVER={hostname},{port};DATABASE=master;UID={username};PWD={password};"
-        f"TrustServerCertificate={trust};"
-    )
+def _connection_string(jurisdiction: str) -> str:
+    from ..app import _db_connection_string
+
+    return _db_connection_string(jurisdiction)
 
 
 def _catalog_path() -> Path:
@@ -392,9 +374,9 @@ def _load_catalog_querytext_rows(path: Path) -> tuple[StoredQueryText, ...]:
     return tuple(query for query, _ in corpus.values())
 
 
-def _load_querytext_rows_from_claimengine() -> tuple[StoredQueryText, ...]:
+def _load_querytext_rows_from_claimengine(jurisdiction: str) -> tuple[StoredQueryText, ...]:
     pyodbc = _load_pyodbc()
-    with pyodbc.connect(_connection_string(), timeout=15) as connection:
+    with pyodbc.connect(_connection_string(jurisdiction), timeout=15) as connection:
         rows = connection.cursor().execute(
             """
             SELECT DataQueryId, Name, DbId, QueryText
@@ -408,9 +390,9 @@ def _load_querytext_rows_from_claimengine() -> tuple[StoredQueryText, ...]:
     )
 
 
-def _load_reuse_corpus_from_claimengine() -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
+def _load_reuse_corpus_from_claimengine(jurisdiction: str) -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
     pyodbc = _load_pyodbc()
-    with pyodbc.connect(_connection_string(), timeout=15) as connection:
+    with pyodbc.connect(_connection_string(jurisdiction), timeout=15) as connection:
         cursor = connection.cursor()
         try:
             rows = cursor.execute(
@@ -463,8 +445,9 @@ def _load_reuse_corpus_from_claimengine() -> dict[int, tuple[StoredQueryText, tu
     return {query_id: (query, tuple(examples)) for query_id, (query, examples) in corpus.items()}
 
 
-def _postgresql_groundtruth_dsn() -> str | None:
-    schema = os.environ.get("IL_GROUNDTRUTH_DATABASE_SCHEMA")
+def _postgresql_groundtruth_dsn(jurisdiction: str = "IL") -> str | None:
+    state = jurisdiction.strip().upper()
+    schema = os.environ.get(f"{state}_GROUNDTRUTH_DATABASE_SCHEMA")
     if not schema:
         return None
     url = os.environ.get("CLAIM_EDITS_DATABASE_URL", "")
@@ -476,13 +459,14 @@ def _postgresql_groundtruth_dsn() -> str | None:
     return url if url.startswith("postgresql://") else None
 
 
-def _load_reuse_corpus_from_postgresql() -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
+def _load_reuse_corpus_from_postgresql(jurisdiction: str = "IL") -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
     import psycopg2
 
-    dsn = _postgresql_groundtruth_dsn()
+    state = jurisdiction.strip().upper()
+    dsn = _postgresql_groundtruth_dsn(state)
     if not dsn:
-        raise EnvironmentError("PostgreSQL groundtruth connection not configured")
-    schema = os.environ["IL_GROUNDTRUTH_DATABASE_SCHEMA"]
+        raise EnvironmentError(f"PostgreSQL groundtruth connection not configured for {state}")
+    schema = os.environ[f"{state}_GROUNDTRUTH_DATABASE_SCHEMA"]
     with psycopg2.connect(dsn) as conn:
         conn.set_session(readonly=True)
         with conn.cursor() as cur:
@@ -578,19 +562,19 @@ def _load_reuse_corpus_from_postgresql() -> dict[int, tuple[StoredQueryText, tup
     return {query_id: (query, tuple(examples)) for query_id, (query, examples) in corpus.items()}
 
 
-def _load_querytext_rows_from_postgresql() -> tuple[StoredQueryText, ...]:
-    corpus = _load_reuse_corpus_from_postgresql()
+def _load_querytext_rows_from_postgresql(jurisdiction: str = "IL") -> tuple[StoredQueryText, ...]:
+    corpus = _load_reuse_corpus_from_postgresql(jurisdiction)
     return tuple(query for query, _ in corpus.values())
 
 
-def load_querytext_rows() -> tuple[StoredQueryText, ...]:
+def load_querytext_rows(jurisdiction: str) -> tuple[StoredQueryText, ...]:
     """Load QueryText rows from ClaimEngine SQL Server."""
-    return _load_querytext_rows_from_claimengine()
+    return _load_querytext_rows_from_claimengine(jurisdiction)
 
 
-def load_reuse_corpus() -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
+def load_reuse_corpus(jurisdiction: str) -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
     """Load reuse corpus from ClaimEngine SQL Server."""
-    return _load_reuse_corpus_from_claimengine()
+    return _load_reuse_corpus_from_claimengine(jurisdiction)
 
 
 def write_reuse_catalog(
@@ -683,13 +667,14 @@ def write_reuse_catalog(
 def find_shadow_match(
     generated_sql: str,
     rows: Iterable[StoredQueryText] | None = None,
+    jurisdiction: str = "IL",
 ) -> ShadowMatch | None:
     if not shadow_matching_enabled():
         return None
     target = extract_pattern(generated_sql)
     if target is None:
         return None
-    candidates = load_querytext_rows() if rows is None else rows
+    candidates = load_querytext_rows(jurisdiction) if rows is None else rows
     for candidate in candidates:
         pattern = extract_pattern(candidate.query_text, candidate.db_id)
         if pattern is None or not patterns_equivalent(target, pattern):
@@ -709,6 +694,7 @@ def find_comparison_candidates(
     generated_sql: str,
     rows: Iterable[StoredQueryText] | None = None,
     limit: int = 5,
+    jurisdiction: str = "IL",
 ) -> list[ComparisonCandidate]:
     if not shadow_matching_enabled():
         return []
@@ -716,7 +702,7 @@ def find_comparison_candidates(
     if target is None:
         return []
     target_filters = set(target.filter_columns)
-    candidates = load_querytext_rows() if rows is None else rows
+    candidates = load_querytext_rows(jurisdiction) if rows is None else rows
     ranked: list[tuple[tuple[int, int, int], ComparisonCandidate]] = []
     for stored in candidates:
         pattern = extract_pattern(stored.query_text, stored.db_id)
@@ -990,6 +976,7 @@ def propose_new_data_query(generated_sql: str) -> ProposedDataQuery:
 def find_reuse_match(
     generated_sql: str,
     corpus: dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]] | None = None,
+    jurisdiction: str = "IL",
 ) -> ReuseMatch | None:
     """Return an exact reusable generic DataQuery match and assignment evidence.
 
@@ -1000,7 +987,7 @@ def find_reuse_match(
     target = extract_pattern(generated_sql)
     if target is None:
         return None
-    entries = load_reuse_corpus() if corpus is None else corpus
+    entries = load_reuse_corpus(jurisdiction) if corpus is None else corpus
     for query, examples in entries.values():
         candidate = extract_pattern(query.query_text, query.db_id)
         if candidate is None or candidate.tables != target.tables:
@@ -1042,13 +1029,13 @@ def find_reuse_match(
     return None
 
 
-def find_shadow_matches(generated_queries: Iterable[str]) -> list[dict[str, object]]:
+def find_shadow_matches(generated_queries: Iterable[str], jurisdiction: str = "IL") -> list[dict[str, object]]:
     if not shadow_matching_enabled():
         return []
     # Each step intentionally performs a fresh database read in MVP1.
     matches = []
     for sql in generated_queries:
-        match = find_shadow_match(sql)
+        match = find_shadow_match(sql, jurisdiction=jurisdiction)
         if match:
             matches.append(match.as_dict())
     return matches

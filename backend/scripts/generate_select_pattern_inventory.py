@@ -14,28 +14,19 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
+from inrules_data_agent.app import _db_connection_string
 from inrules_data_agent.retrieval.select_inventory import SelectEvidence, analyze_select, load_frontier_tables
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "backend"
 OUTPUT = ROOT / "Select_QueryText_Global_Inventory.xlsx"
 FRONTIER_DIR = BACKEND / "src" / "inrules_data_agent" / "in_memory_schema"
+JURISDICTION = os.environ.get("JURISDICTION", "IL").strip().upper()
 
 
-def connection_string() -> str:
+def connection_string(jurisdiction: str = "IL") -> str:
     load_dotenv(ROOT / ".env")
-    hostname = os.environ.get("DB_HOSTNAME") or os.environ.get("hostname")
-    username = os.environ.get("DB_USERNAME") or os.environ.get("db_username")
-    password = os.environ.get("DB_PASSWORD") or os.environ.get("db_password")
-    port = os.environ.get("DB_PORT") or os.environ.get("port") or "1433"
-    trust = os.environ.get("DB_TRUST_SERVER_CERTIFICATE", "yes")
-    if not hostname or not username or not password:
-        raise RuntimeError("ClaimEngine database credentials are not configured")
-    return (
-        "DRIVER={ODBC Driver 18 for SQL Server};"
-        f"SERVER={hostname},{port};DATABASE=master;UID={username};PWD={password};"
-        f"Encrypt=yes;TrustServerCertificate={trust}"
-    )
+    return _db_connection_string(jurisdiction)
 
 
 def load_rows() -> list[dict[str, object]]:
@@ -66,7 +57,7 @@ def load_rows() -> list[dict[str, object]]:
           AND dq.QueryText IS NOT NULL
         ORDER BY dp.EditId, dp.DataPackageVersion, dpdq.Priority, dpdq.Id
     """
-    with pyodbc.connect(connection_string(), timeout=30) as connection:
+    with pyodbc.connect(connection_string(JURISDICTION), timeout=30) as connection:
         cursor = connection.cursor()
         cursor.execute(query)
         columns = [column[0] for column in cursor.description]

@@ -449,7 +449,7 @@ def test_reuse_corpus_falls_back_to_templates_without_assignment_permissions(tmp
         "inrules_data_agent.retrieval.querytext_shadow._connection_string",
         return_value="test",
     ):
-        corpus = load_reuse_corpus()
+        corpus = load_reuse_corpus("IL")
 
     query, assignments = corpus[68]
     assert query.name == "DrugOverrides_ByTypeAndDrugAndDOS"
