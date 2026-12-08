@@ -68,11 +68,12 @@ OPENAI_VERIFY_SSL=false
 
 ENVIRONMENT=dev
 
-# SQL Server connection
-DB_HOSTNAME=your-sql-server-host
-DB_PORT=1433
-DB_USERNAME=your_db_user
-DB_PASSWORD=your_db_password
+# SQL Server connection for IL
+IL_GROUNDTRUTH_SQL_HOST=your-sql-server-host
+IL_GROUNDTRUTH_SQL_PORT=1433
+IL_GROUNDTRUTH_SQL_DATABASE=ClaimEngine
+IL_GROUNDTRUTH_SQL_USERNAME=your_db_user
+IL_GROUNDTRUTH_SQL_PASSWORD=your_db_password
 DB_TRUST_SERVER_CERTIFICATE=yes     # Required for self-signed certs
 
 # Optional local Qdrant schema retrieval
@@ -89,7 +90,7 @@ SCHEMA_RETRIEVAL_FINAL_LIMIT=8
 DATAQUERY_SHADOW_ENABLED=false
 ```
 
-> **Windows note:** The backend uses `DB_`-prefixed keys to avoid the Windows environment variable `USERNAME` shadowing the database username from `.env`.
+Configure the corresponding `MO_GROUNDTRUTH_SQL_*` and `LA_GROUNDTRUTH_SQL_*` variables in [`backend/.env.example`](backend/.env.example) if you use those jurisdictions. Each configured state requires a host, database name, username, and password. The port defaults to `1433`.
 
 ### 2. Install dependencies
 

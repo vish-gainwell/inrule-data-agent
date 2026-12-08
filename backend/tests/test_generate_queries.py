@@ -153,7 +153,7 @@ def test_local_inside_kubernetes_fails_closed(monkeypatch):
 def test_local_mo_fails_closed(monkeypatch):
     monkeypatch.setenv("ENVIRONMENT", "LOCAL")
 
-    with pytest.raises(EnvironmentError, match="supports IL query generation only"):
+    with pytest.raises(EnvironmentError, match="supports IL and LA only, not MO"):
         generate_module._call_configured_provider(
             "Load a value", "DDL", jurisdiction="MO"
         )
@@ -4350,7 +4350,8 @@ def test_select_ddls_includes_enriched_plandata_metadata():
 
 
 def test_select_ddls_adds_live_schema_for_history_support_tables():
-    def fake_live_schema(database, schema, table):
+    def fake_live_schema(database, schema, table, jurisdiction):
+        assert jurisdiction == "MO"
         return f"CREATE TABLE [{database}].[{schema}].[{table}] ([id] int)"
 
     with patch(
@@ -4360,7 +4361,8 @@ def test_select_ddls_adds_live_schema_for_history_support_tables():
     ) as read_live_schema:
         ddls = select_ddls(
             "Query claim JOIN claimpharm and enrollkeys LEFT JOIN member using "
-            "NDC_Limits DaysTillRefill and NDCMaintDetails MaxScriptDays"
+            "NDC_Limits DaysTillRefill and NDCMaintDetails MaxScriptDays",
+            jurisdiction="MO",
         )
 
     joined = "\n".join(ddls)
