@@ -34,9 +34,9 @@ def test_load_reuse_corpus_from_claimengine():
         "inrules_data_agent.retrieval.querytext_shadow._load_reuse_corpus_from_claimengine",
         return_value=_corpus(),
     ) as live_loader:
-        corpus = load_reuse_corpus()
+        corpus = load_reuse_corpus("IL")
 
-    live_loader.assert_called_once_with()
+    live_loader.assert_called_once_with("IL")
     query, assignments = corpus[101]
     assert query.name == "NDCParams_ValueByName"
     assert assignments == _corpus()[101][1]
@@ -55,7 +55,7 @@ def test_load_querytext_rows_from_claimengine():
         "inrules_data_agent.retrieval.querytext_shadow._load_querytext_rows_from_claimengine",
         return_value=(_corpus()[101][0],),
     ) as live_loader:
-        rows = load_querytext_rows()
+        rows = load_querytext_rows("IL")
 
-    live_loader.assert_called_once_with()
+    live_loader.assert_called_once_with("IL")
     assert rows == (_corpus()[101][0],)

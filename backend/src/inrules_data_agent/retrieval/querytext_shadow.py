@@ -667,13 +667,14 @@ def write_reuse_catalog(
 def find_shadow_match(
     generated_sql: str,
     rows: Iterable[StoredQueryText] | None = None,
+    jurisdiction: str = "IL",
 ) -> ShadowMatch | None:
     if not shadow_matching_enabled():
         return None
     target = extract_pattern(generated_sql)
     if target is None:
         return None
-    candidates = load_querytext_rows() if rows is None else rows
+    candidates = load_querytext_rows(jurisdiction) if rows is None else rows
     for candidate in candidates:
         pattern = extract_pattern(candidate.query_text, candidate.db_id)
         if pattern is None or not patterns_equivalent(target, pattern):
@@ -693,6 +694,7 @@ def find_comparison_candidates(
     generated_sql: str,
     rows: Iterable[StoredQueryText] | None = None,
     limit: int = 5,
+    jurisdiction: str = "IL",
 ) -> list[ComparisonCandidate]:
     if not shadow_matching_enabled():
         return []
@@ -700,7 +702,7 @@ def find_comparison_candidates(
     if target is None:
         return []
     target_filters = set(target.filter_columns)
-    candidates = load_querytext_rows() if rows is None else rows
+    candidates = load_querytext_rows(jurisdiction) if rows is None else rows
     ranked: list[tuple[tuple[int, int, int], ComparisonCandidate]] = []
     for stored in candidates:
         pattern = extract_pattern(stored.query_text, stored.db_id)
@@ -1027,13 +1029,13 @@ def find_reuse_match(
     return None
 
 
-def find_shadow_matches(generated_queries: Iterable[str]) -> list[dict[str, object]]:
+def find_shadow_matches(generated_queries: Iterable[str], jurisdiction: str = "IL") -> list[dict[str, object]]:
     if not shadow_matching_enabled():
         return []
     # Each step intentionally performs a fresh database read in MVP1.
     matches = []
     for sql in generated_queries:
-        match = find_shadow_match(sql)
+        match = find_shadow_match(sql, jurisdiction=jurisdiction)
         if match:
             matches.append(match.as_dict())
     return matches

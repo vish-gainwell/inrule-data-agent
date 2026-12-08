@@ -24,6 +24,7 @@ from inrules_data_agent.generator.generate import (  # noqa: E402
     select_ddls,
 )
 
+JURISDICTION = os.environ.get("JURISDICTION", "IL").strip().upper()
 REPORT_VERSION = os.environ.get("REPORT_VERSION", "11")
 SOURCE = ROOT / os.environ.get(
     "REPORT_SOURCE_WORKBOOK",
@@ -516,6 +517,7 @@ def main() -> None:
                 consolidated_meaning,
                 description=rule_context["description"],
                 acceptance_criteria=rule_context["acceptance_criteria"],
+                jurisdiction=JURISDICTION,
             )
         finally:
             if previous_limit is None:
@@ -602,6 +604,7 @@ def main() -> None:
                 meaning,
                 description=rule_context["description"],
                 acceptance_criteria=rule_context["acceptance_criteria"],
+                jurisdiction=JURISDICTION,
             )
         finally:
             if previous_limit is None:

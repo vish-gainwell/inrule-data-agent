@@ -216,10 +216,11 @@ def evaluate_input_data_query(
             original_query=original_query,
             input_dq=input_dq,
             business_meaning=business_meaning,
+            jurisdiction=jurisdiction,
         )
 
     if fit["verdict"] == "PARTIAL_FIT":
-        ddl_statements = select_ddls(business_meaning)
+        ddl_statements = select_ddls(business_meaning, jurisdiction=jurisdiction)
         ddl_context = "\n".join(ddl_statements) if ddl_statements else ""
         if ddl_context:
             augment_result = augment_query(
@@ -253,6 +254,7 @@ def evaluate_input_data_query(
                     original_query=original_query,
                     input_dq=augmented_dq,
                     business_meaning=business_meaning,
+                    jurisdiction=jurisdiction,
                 )
 
     return None
@@ -305,12 +307,13 @@ def _build_result(
     input_dq: Any,
     business_meaning: str,
     skip_validation: bool = False,
+    jurisdiction: str = "IL",
 ) -> dict | None:
     if skip_validation:
         validation_status = "PRODUCTION_APPROVED"
         review_warnings: list[str] = []
     else:
-        ddl_statements = select_ddls(business_meaning)
+        ddl_statements = select_ddls(business_meaning, jurisdiction=jurisdiction)
         ddl_context = "\n".join(ddl_statements) if ddl_statements else ""
         validation_status, review_warnings = _validate_fit_sql(
             query_text, business_meaning, ddl_context,

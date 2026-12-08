@@ -260,7 +260,7 @@ def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str
         reuse_matches = []
         if reuse_corpus is not None:
             for sql in assembled:
-                reuse_match = find_reuse_match(sql, reuse_corpus)
+                reuse_match = find_reuse_match(sql, reuse_corpus, jurisdiction=request.jurisdiction)
                 if reuse_match:
                     reuse_matches.append(reuse_match.as_dict())
         reuse_decision = (
