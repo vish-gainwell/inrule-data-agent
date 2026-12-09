@@ -42,7 +42,7 @@ class GenerateQueriesRequest(BaseModel):
     acceptance_criteria: str | list[str] | None = None
     steps: list[Step]
     generation_mode: str = "draft"
-    jurisdiction: Literal["IL", "MO", "LA"] = "IL"
+    jurisdiction: Literal["IL", "MO", "LA", "BASE"] = "IL"
 
 
 class BulkGenerateQueriesRequest(BaseModel):
@@ -53,7 +53,7 @@ class BulkGenerateQueriesRequest(BaseModel):
 class ExecuteQueryRequest(BaseModel):
     sql: str
     params: dict[str, str] = Field(default_factory=dict)
-    jurisdiction: Literal["IL", "MO", "LA"] = "IL"
+    jurisdiction: Literal["IL", "MO", "LA", "BASE"] = "IL"
 
 
 _CRITERION_REF_RE = re.compile(r"(?:acceptance\s+criteria|AC)?\s*(\d+)", re.IGNORECASE)
