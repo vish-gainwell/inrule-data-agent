@@ -52,19 +52,20 @@ provider; request jurisdiction selects the Bedrock project where applicable.
 
 | `ENVIRONMENT` | Provider | Jurisdictions | Runtime restriction |
 | --- | --- | --- | --- |
-| `LOCAL` | OpenAI-compatible | IL only | Prohibited in Kubernetes |
-| `DEV` | Bedrock | IL and MO | Deployed environments only |
-| `SIT` | Bedrock | IL and MO | Deployed environments only |
-| `UAT` | Bedrock | IL and MO | Deployed environments only |
-| `PROD` | Bedrock | IL and MO | Deployed environments only |
+| `LOCAL` | OpenAI-compatible | IL, LA, BASE | Prohibited in Kubernetes |
+| `DEV` | Bedrock | IL, MO, LA, BASE | Deployed environments only |
+| `SIT` | Bedrock | IL, MO, LA, BASE | Deployed environments only |
+| `UAT` | Bedrock | IL, MO, LA, BASE | Deployed environments only |
+| `PROD` | Bedrock | IL, MO, LA, BASE | Deployed environments only |
 
 For `LOCAL`, set `OPENAI_API_KEY`. `OPENAI_MODEL`, `OPENAI_BASE_URL` (or the legacy
 `OPENAI_API_BASE`), `OPENAI_TIMEOUT_SECONDS`, and `OPENAI_VERIFY_SSL` may override their
 built-in defaults. LOCAL requests fail closed for MO and whenever
-`KUBERNETES_SERVICE_HOST` indicates Kubernetes.
+`KUBERNETES_SERVICE_HOST` indicates Kubernetes. IL, LA and BASE are supported in LOCAL mode.
 
-For Bedrock environments, set `BEDROCK_PROJECT_IL` for IL requests and
-`BEDROCK_PROJECT_MO` for MO requests; each jurisdiction requires its own project.
+For Bedrock environments, set `BEDROCK_PROJECT_IL` for IL requests,
+`BEDROCK_PROJECT_MO` for MO, `BEDROCK_PROJECT_LA` for LA, and
+`BEDROCK_PROJECT_BASE` for BASE requests; each jurisdiction requires its own project.
 `BEDROCK_MODEL` and `BEDROCK_REGION` select the model and AWS region, with defaults of
 `openai.gpt-5.5` and `us-east-1`. Missing or unsupported `ENVIRONMENT` values fail closed,
 as does a request whose jurisdiction-specific Bedrock project is not configured.
