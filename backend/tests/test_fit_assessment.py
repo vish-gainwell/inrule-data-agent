@@ -452,3 +452,23 @@ def test_input_fit_checks_nonstandard_output_named_by_the_consumer():
     with patch("inrules_data_agent.fit_assessment.assess_fit") as assess:
         assert evaluate_input_data_query(step, step.business_meaning) is None
     assess.assert_not_called()
+
+@pytest.mark.parametrize(("column", "runtime"), [
+    ("PrescriberNpi", "{{ProviderId}}"),
+    ("PrescriberNpi", "{{BillingProvider.NPI}}"),
+    ("ProviderId", "{{PrescriberNpi}}"),
+])
+def test_input_fit_validates_the_bound_prescriber_role(column, runtime):
+    meaning = "The incoming claim prescriber NPI resolves to an internal provider ID."
+    query = "SELECT p.ID FROM InMemory.dbo.PROVIDER p WHERE p.NPI = '{{:" + column + "}}'"
+    step = Step(
+        step_number=1,
+        business_meaning=meaning,
+        requires_data_query=True,
+        input_data_query={"query_text": query, "query_params": {column: runtime}},
+    )
+    with patch("inrules_data_agent.fit_assessment.assess_fit", return_value=None) as assessor:
+        assert evaluate_input_data_query(step, meaning) is None
+    assert assessor.called == (runtime == "{{PrescriberNpi}}")
+    if assessor.called:
+        assert "{{PrescriberNpi}}" in assessor.call_args.args[1]

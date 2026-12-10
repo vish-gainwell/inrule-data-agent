@@ -225,3 +225,240 @@ def test_positive_existence_marker_can_accompany_real_values():
         "WHERE m.[Type] = 'Bypass'"
     )
     assert lookup_grounding_issue(sql, "Check for an active member bypass entry") is None
+
+@pytest.mark.parametrize(("sql", "meaning", "accepted"), [
+    (
+        "SELECT m.DeathDate FROM InMemory.dbo.MEMBER m WHERE m.MemberId = {{MemberId}}",
+        "The current transaction is an E1 eligibility transaction.",
+        False,
+    ),
+    (
+        "SELECT {{TransactionType}} AS TransactionType",
+        "The current transaction is an E1 eligibility transaction.",
+        True,
+    ),
+    (
+        "SELECT d.DESI FROM HRX.dbo.NDC_Desi_Mstr d WHERE d.NDCKey = {{ClaimTransaction.Ndc}}",
+        "No NDC_Desi_Mstr record exists for the current secondary ingredient NDC.",
+        False,
+    ),
+    (
+        "SELECT {{IngredientNdc}}, d.DESI FROM HRX.dbo.NDC_Desi_Mstr d WHERE d.NDCKey = {{ClaimTransaction.Ndc}}",
+        "Check the DESI value for the current secondary ingredient.",
+        False,
+    ),
+    (
+        "SELECT d.DESI FROM HRX.dbo.NDC_Desi_Mstr d WHERE d.NDCKey = {{IngredientNdc}}",
+        "For the effective NDC_Desi_Mstr record selected by the current secondary ingredient NDC, the DESI value is 5 or 6.",
+        True,
+    ),
+    (
+        "SELECT d.DESI FROM HRX.dbo.NDC_Desi_Mstr d WHERE d.NDCKey = {{ClaimTransaction.Ndc}}",
+        "Return DESI for the claim NDC before looking at secondary ingredients.",
+        True,
+    ),
+    (
+        "SELECT reject_code FROM HRX.dbo.NCPDP_Reject_Codes WHERE reject_code IN ([[SubmittedOtherPayerRejectCodes]])",
+        "For the current COB Other Payer Reject Code occurrence, validate the submitted Other Payer Reject Code 472-6E.",
+        False,
+    ),
+    (
+        "SELECT reject_code FROM HRX.dbo.NCPDP_Reject_Codes WHERE reject_code = {{HrxTransaction.ClaimDetail.COBOtherPaymentsSeg.COBOtherPayments:$0.OtherPayerRejectCds:$1.otherPayerRejectCd_472_6E}}",
+        "For the current COB Other Payer Reject Code occurrence, validate the submitted Other Payer Reject Code 472-6E.",
+        True,
+    ),
+    (
+        "SELECT reject_code FROM HRX.dbo.NCPDP_Reject_Codes WHERE reject_code IN ([[SubmittedOtherPayerRejectCodes]])",
+        "Retrieve active reject codes for all submitted other payer reject codes.",
+        True,
+    ),
+    (
+        "SELECT pe.NPI FROM HRX.dbo.prescribrExclusion pe WHERE pe.NPI = {{ProviderId}}",
+        "The claim prescriber's NPI is found on the Prescriber Exclusion List.",
+        False,
+    ),
+    (
+        "SELECT pe.NPI FROM HRX.dbo.prescribrExclusion pe WHERE pe.NPI = {{HrxTransaction.ClaimDetail.PrescriberSeg.prescriberID_411_DB}}",
+        "The claim prescriber's NPI is found on the Prescriber Exclusion List.",
+        True,
+    ),
+    (
+        "SELECT p.ID FROM InMemory.dbo.PROVIDER p WHERE p.NPI = {{BillingProvider.NPI}}",
+        "The incoming claim prescriber NPI resolves to an internal provider ID (ProvID).",
+        False,
+    ),
+    (
+        "SELECT p.ID FROM InMemory.dbo.PROVIDER p WHERE p.NPI = {{PrescriberNpi}}",
+        "The incoming claim prescriber NPI resolves to an internal provider ID (ProvID).",
+        True,
+    ),
+    (
+        "SELECT COUNT(*) FROM HRX.dbo.DrugOverrides WHERE Type = '4321_OBRA__Drugs'",
+        "The incoming claim drug is found in the configured 4321_OBRA_Drugs list for OBRA drugs requiring PA.",
+        False,
+    ),
+    (
+        "SELECT COUNT(*) FROM HRX.dbo.DrugOverrides WHERE Type = '4321_OBRA_Drugs'",
+        "The incoming claim drug is found in the configured 4321_OBRA_Drugs list for OBRA drugs requiring PA.",
+        True,
+    ),
+    (
+        "SELECT CAST(NULLIF(r.Rebate, r.Rebate) AS INT) FROM HRX.dbo.NDC_Rebate_Mstr r",
+        "Return the rebate indicator for the current NDC",
+        False,
+    ),
+    (
+        "SELECT COALESCE(r.Rebate, r.Rebate) FROM HRX.dbo.NDC_Rebate_Mstr r",
+        "Return the rebate indicator for the current NDC",
+        True,
+    ),
+])
+def test_query_uses_the_current_steps_fact_and_runtime_input(sql, meaning, accepted):
+    assert (lookup_grounding_issue(sql, meaning) is None) == accepted
+
+@pytest.mark.parametrize("meaning", [
+    "The current transaction is an E1 eligibility transaction and the member has a date of death.",
+    "The current transaction is an E1 eligibility transaction. Return the member date of death.",
+    "Submitted transaction code is B1 Billing, and the provider is active on DOS.",
+    "ATOMIC DATA RETRIEVAL OBJECTIVE:\nGet the member date of death.\n\n"
+    "CURRENT BUSINESS FACT CONSTRAINTS AND REQUESTED OUTPUT:\n"
+    "The current transaction is an E1 eligibility transaction. Check the member date of death.",
+])
+def test_transaction_condition_does_not_replace_a_combined_lookup(meaning):
+    from inrules_data_agent.generator.generate import _grounded_business_pattern_candidate
+
+    ddl = "CREATE TABLE InMemory.dbo.MEMBER (MemberId VARCHAR(20), DeathDate DATE);"
+    sql = "SELECT m.DeathDate FROM InMemory.dbo.MEMBER m WHERE m.MemberId = {{MemberId}}"
+    assert _grounded_business_pattern_candidate(meaning, ddl) is None
+    assert lookup_grounding_issue(sql, meaning) is None
+
+
+@pytest.mark.parametrize("meaning", [
+    "The current transaction is an E1 eligibility transaction.",
+    "Submitted transaction code is B1 Billing.",
+    "Check whether the current transaction is an E1 eligibility transaction? Required result shape: scalar.",
+    "ATOMIC DATA RETRIEVAL OBJECTIVE:\nReturn the transaction code. Required result shape: scalar.\n\n"
+    "CURRENT BUSINESS FACT CONSTRAINTS AND REQUESTED OUTPUT:\n"
+    "The current transaction is an E1 eligibility transaction.",
+])
+def test_standalone_transaction_condition_uses_the_submitted_code(meaning):
+    from inrules_data_agent.generator.generate import _grounded_business_pattern_candidate
+
+    sql = _grounded_business_pattern_candidate(meaning, "")
+    assert sql == "SELECT {{HRXRequest.TransactionHdr.transactionCd_103_A3}} AS TransactionType"
+    assert lookup_grounding_issue(sql, meaning) is None
+    assert lookup_grounding_issue("SELECT m.DeathDate FROM InMemory.dbo.MEMBER m", meaning)
+
+@pytest.mark.parametrize(("sql", "meaning", "accepted"), [
+    (
+        "SELECT COUNT(*) FROM HRX.dbo.DrugOverrides WHERE Type IN ('4321_OBRA_Drugs', 'OTHER')",
+        "Check the configured 4321_OBRA_Drugs list.",
+        False,
+    ),
+    (
+        "SELECT COUNT(*) FROM HRX.dbo.DrugOverrides WHERE Type = '4321_OBRA_Drugs' OR Type = 'OTHER'",
+        "Check the configured 4321_OBRA_Drugs list.",
+        False,
+    ),
+    (
+        "SELECT COUNT(*) FROM HRX.dbo.DrugOverrides WHERE Type = '4321_OBRA_Drugs' OR NDCKey = {{Ndc}}",
+        "Check the configured 4321_OBRA_Drugs list.",
+        False,
+    ),
+    (
+        "SELECT COUNT(*) FROM HRX.dbo.DrugOverrides WHERE Type IN ('4321_OBRA_Drugs') AND (NDCKey = {{Ndc}} OR GCN_SeqNo = {{GcnSeqNo}})",
+        "Check the configured 4321_OBRA_Drugs list.",
+        True,
+    ),
+    (
+        "SELECT COUNT(*) FROM HRX.dbo.DrugOverrides WHERE Type <> '4321_OBRA_Drugs'",
+        "Check the configured 4321_OBRA_Drugs list.",
+        False,
+    ),
+    (
+        "SELECT p.NPI FROM HRX.dbo.prescriberAllowed p WHERE p.NPI = {{PrescriberNpiQualifier}}",
+        "Check that the prescribing provider NPI is allowed.",
+        False,
+    ),
+    (
+        "SELECT p.NPI FROM HRX.dbo.prescriberAllowed p WHERE p.NPI = {{PharmacyPrescriberNpiOverride}}",
+        "Check that the prescribing provider NPI is allowed.",
+        False,
+    ),
+    (
+        "SELECT p.NPI FROM HRX.dbo.prescriberAllowed p WHERE p.NPI = {{Prescriber.NPI}}",
+        "Check that the prescribing provider NPI is allowed.",
+        True,
+    ),
+    (
+        "SELECT p.DESI FROM HRX.dbo.DrugFacts p WHERE p.NDC = {{ClaimTransaction.Ndc}}",
+        "Check whether the secondary NDC is DESI.",
+        False,
+    ),
+    (
+        "SELECT p.DESI FROM HRX.dbo.DrugFacts p WHERE p.NDC = {{ClaimTransaction.Ndc}}",
+        "Return this compound ingredient's NDC classification.",
+        False,
+    ),
+    (
+        "SELECT p.DESI FROM HRX.dbo.DrugFacts p WHERE p.NDC = {{IngredientNdc}}",
+        "Check whether the secondary NDC is DESI.",
+        True,
+    ),
+    (
+        "SELECT reject_code FROM HRX.dbo.NCPDP_Reject_Codes WHERE reject_code IN ([[SubmittedOtherPayerRejectCodes]])",
+        "Validate the current other payer's reject code.",
+        False,
+    ),
+    (
+        "SELECT r.Rebate FROM HRX.dbo.NDC_Rebate_Mstr r WHERE r.NDCKey = {{Ndc}}",
+        "Return the rebate indicator for the current NDC",
+        True,
+    ),
+    (
+        "SELECT CAST(NULLIF(r.Rebate, Rebate) AS INT) FROM HRX.dbo.NDC_Rebate_Mstr r",
+        "Return the rebate indicator for the current NDC",
+        False,
+    ),
+])
+def test_query_scope_paraphrases_and_predicates(sql, meaning, accepted):
+    assert (lookup_grounding_issue(sql, meaning) is None) == accepted
+
+def test_generic_override_scope_uses_the_single_configured_type():
+    meaning = "Check whether the current drug is on the configured drug override list."
+    context = "This step uses override type 4321_OBRA_Drugs."
+    assert lookup_grounding_issue(
+        "SELECT COUNT(*) FROM HRX.dbo.DrugOverrides WHERE Type = 'OTHER'", meaning,
+        supporting_context=context,
+    )
+    assert lookup_grounding_issue(
+        "SELECT COUNT(*) FROM HRX.dbo.DrugOverrides WHERE Type = '4321_OBRA_Drugs'", meaning,
+        supporting_context=context,
+    ) is None
+
+def test_current_ingredient_accepts_ground_truth_current_iteration_path():
+    sql = (
+        "SELECT OverrideID FROM HRX.dbo.DrugOverrides WHERE (NDCKey = "
+        "{{HrxTransaction.ClaimDetail.CompoundSeg.CompoundIngredients:$"
+        ".compoundProductID_489_TE}} OR GCN_SeqNo = {{CompoundNdcGcnSeqNo}})"
+    )
+    assert lookup_grounding_issue(sql, "Find drug overrides for the primary ingredient NDC or GCNSeqNo.") is None
+
+@pytest.mark.parametrize(("ndc", "gcn", "hic3", "accepted"), [
+    ("IngredientNdc", "ClaimRequest.DrugRequested.GCNSeqNo.Code", "ClaimRequest.DrugRequested.HIC3.Code", False),
+    ("IngredientNdc", "CompoundNdcGcnSeqNo", "ClaimRequest.DrugRequested.HIC3.Code", False),
+    ("IngredientNdc", "ClaimRequest.DrugsRequested:$.HIC3.Code", "ClaimRequest.DrugsRequested:$.GCNSeqNo.Code", False),
+    ("ClaimRequest.DrugsRequested:$.NDC.Code", "ClaimRequest.DrugsRequested:$.GCNSeqNo.Code", "ClaimRequest.DrugsRequested:$.HIC3.Code", True),
+    ("IngredientNdc", "CompoundNdcGcnSeqNo", "ClaimRequest.DrugsRequested:$1.HIC3.Code", True),
+])
+def test_ingredient_override_alternatives_use_the_current_ingredient(ndc, gcn, hic3, accepted):
+    sql = (
+        "SELECT COUNT(*) FROM HRX.dbo.DrugOverrides WHERE ("
+        f"NDCKey = {{{{{ndc}}}}} OR GCN_SeqNo = {{{{{gcn}}}}} OR HIC3 = {{{{{hic3}}}}}) "
+        "AND Type LIKE '%Rebate%' AND Type NOT LIKE '%NonCompound%'"
+    )
+    meaning = (
+        "No qualifying active DrugOverrides rebate override exists for the current secondary "
+        "compound ingredient by NDC, GCNSeqNo, or HIC3."
+    )
+    assert (lookup_grounding_issue(sql, meaning) is None) == accepted

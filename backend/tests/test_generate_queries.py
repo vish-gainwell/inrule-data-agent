@@ -5832,3 +5832,36 @@ def test_generation_repairs_a_fixed_requested_count_next_to_real_data(draft_mode
         result = generate_query_result_for_step("Count member bypass entries.", draft_mode=draft_mode)
     assert result["queries"] == [corrected]
     assert "independent of its source rows" in model_call.call_args.args[2]
+
+def test_ambiguous_configured_override_name_stops_generation():
+    result = generate_query_result_for_step(
+        "Check whether the incoming drug appears in the configured 7659_OBRA_Drugs list.",
+        description="The list is named 7659_OBRA__Drugs.",
+        draft_mode=True,
+    )
+    assert result["queries"] == []
+    assert result["failure_category"] == "AMBIGUOUS_CONFIGURATION"
+    assert "7659_OBRA_Drugs" in result["failure_reason"]
+    assert "7659_OBRA__Drugs" in result["failure_reason"]
+
+@pytest.mark.parametrize(("description", "fragment"), [
+    ("The lookup is required.", "does not name"),
+    ("Applicable override type 4321_OBRA_Drugs or override type 4321_SMI_Drugs.", "multiple"),
+])
+def test_generic_named_override_requires_unambiguous_configuration(description, fragment):
+    result = generate_query_result_for_step(
+        "Check whether the current drug is on the configured drug override list.",
+        description=description,
+        draft_mode=True,
+    )
+    assert result["queries"] == []
+    assert result["failure_category"] == "AMBIGUOUS_CONFIGURATION"
+    assert fragment in result["failure_reason"]
+
+
+def test_only_current_explicit_override_name_can_conflict():
+    from inrules_data_agent.sql_grounding import override_list_conflict
+
+    meaning = "The claim drug must be on the configured 4321_OBRA_Drugs list."
+    assert override_list_conflict(meaning, "Another step checks type 4321_SMI_Drugs.") is None
+    assert override_list_conflict(meaning, "Uses override type 4321_OBRA__Drugs.")

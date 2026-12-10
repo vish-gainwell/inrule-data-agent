@@ -40,6 +40,107 @@ _LOOKUP_FACT_COLUMNS = {
 _CONFIGURED_ATTRIBUTE_VALUE = re.compile(r"\bconfigured\b[^.]*\bvalue\b", re.I)
 
 
+
+_TRANSACTION_TYPE_STEP = re.compile(
+    r"(?:check whether |confirm (?:that )?|determine whether )?(?:the )?"
+    r"(?:(?:submitted |current |claim )*transaction (?:code|type)(?: \(103-A3\))? "
+    r"(?:is|equals|=) ['\"]?[a-z]\d['\"]?(?: billing| eligibility| reversal| rebill)?|"
+    r"current transaction is (?:an? )?['\"]?[a-z]\d['\"]?"
+    r"(?: billing| eligibility| reversal| rebill)? transaction)[.?!]?",
+    re.I,
+)
+_TRANSACTION_TYPE_PROJECTION = re.compile(
+    r"(?:return|retrieve|get|project) (?:the )?(?:submitted |current |claim )*"
+    r"transaction (?:code|type)(?: \(103-A3\))?[.?!]?",
+    re.I,
+)
+_RESULT_SHAPE_SUFFIX = re.compile(r"\s+Required result shape: (?:scalar|count|value_set)\.\s*$", re.I)
+_INGREDIENT_SCOPE = re.compile(
+    r"\b(?:current|selected|indexed|primary|secondary|this) (?:compound )?ingredient\b"
+    r"|\b(?:primary|secondary|indexed) (?:compound )?NDC\b"
+    r"|\bcompound ingredient(?:['\u2019]s| for the) NDC\b",
+    re.I,
+)
+_PRESCRIBER_NPI = re.compile(
+    r"\b(?:prescriber(?:['\u2019]s)?|prescribing provider(?:['\u2019]s)?) NPI\b", re.I
+)
+_CURRENT_PAYER_REJECT_CODE = re.compile(
+    r"\b(?:current|selected|indexed) (?:COB )?other payer(?:['\u2019]s)? reject code\b"
+    r"|\breject code for the (?:current|selected|indexed) (?:COB )?other payer\b",
+    re.I,
+)
+_OVERRIDE_LIST = re.compile(r"\b[0-9]+_[a-z0-9_]+\b", re.I)
+_NAMED_OVERRIDE_REQUEST = re.compile(
+    r"\b(?:configured|named) (?:drug )?override (?:list|type)\b", re.I
+)
+
+
+def is_transaction_type_step(meaning: str) -> bool:
+    objective, separator, current_fact = meaning.partition(
+        "CURRENT BUSINESS FACT CONSTRAINTS AND REQUESTED OUTPUT:"
+    )
+    if not separator:
+        return bool(_TRANSACTION_TYPE_STEP.fullmatch(_RESULT_SHAPE_SUFFIX.sub("", meaning).strip()))
+    objective = objective.removeprefix("ATOMIC DATA RETRIEVAL OBJECTIVE:").strip()
+    objective = _RESULT_SHAPE_SUFFIX.sub("", objective).strip()
+    return bool(
+        _TRANSACTION_TYPE_STEP.fullmatch(current_fact.strip())
+        and (_TRANSACTION_TYPE_STEP.fullmatch(objective) or _TRANSACTION_TYPE_PROJECTION.fullmatch(objective))
+    )
+
+
+def is_indexed_payer_reject_step(meaning: str) -> bool:
+    return bool(_CURRENT_PAYER_REJECT_CODE.search(meaning))
+
+
+def is_prescriber_npi_step(meaning: str) -> bool:
+    return bool(_PRESCRIBER_NPI.search(meaning) and not re.search(
+        r"\b(?:historical|previous|prior) (?:claim|prescriber)\b", meaning, re.I
+    ))
+
+
+def uses_current_ingredient(meaning: str) -> bool:
+    return bool(_INGREDIENT_SCOPE.search(meaning))
+
+
+def _override_list_names(meaning: str) -> set[str]:
+    names = set()
+    for match in re.finditer(
+        r"\b(?:override (?:list|type)|type|configured)\s+['\"]?([0-9]+_[a-z0-9_]+)\b"
+        r"|\b([0-9]+_[a-z0-9_]+)['\"]?\s+(?:drug override )?list\b",
+        meaning,
+        re.I,
+    ):
+        names.add(match.group(1) or match.group(2))
+    return names
+
+
+def _configured_override_names(meaning: str, context: str) -> set[str]:
+    names = _override_list_names(meaning)
+    if names or not _NAMED_OVERRIDE_REQUEST.search(meaning):
+        return names
+    return _override_list_names(context)
+
+
+def override_list_conflict(meaning: str, context: str) -> str | None:
+    names = _override_list_names(meaning)
+    if not names and _NAMED_OVERRIDE_REQUEST.search(meaning):
+        configured = _configured_override_names(meaning, context)
+        if not configured:
+            return "The step does not name the configured drug override type"
+        if len(configured) > 1:
+            return "The step could refer to multiple configured drug override types: " + ", ".join(sorted(configured))
+    context_names = set(_OVERRIDE_LIST.findall(context))
+    for name in sorted(names):
+        normalized = re.sub("_+", "_", name.casefold())
+        alternatives = sorted(other for other in names | context_names
+                              if re.sub("_+", "_", other.casefold()) == normalized
+                              and other.casefold() != name.casefold())
+        if alternatives:
+            return f"Conflicting drug override types {name} and {', '.join(alternatives)} require confirmation"
+    return None
+
+
 def _needs_rebate_maintenance_source(meaning: str) -> bool:
     if re.search(r"\bndc_rebate_mstr\b", meaning, re.I):
         return True
@@ -176,6 +277,19 @@ def _is_logical_drug_column(column: exp.Column, source: exp.Expression) -> bool:
     )
 
 
+def _same_column(left: exp.Expression, right: exp.Expression, scope: Scope) -> bool:
+    if not isinstance(left, exp.Column) or not isinstance(right, exp.Column):
+        return False
+    if left.name.casefold() != right.name.casefold() or left.is_star or right.is_star:
+        return False
+    if left.table and right.table:
+        return [part.name.casefold() for part in left.parts] == [
+            part.name.casefold() for part in right.parts
+        ]
+    sources = scope.selected_sources
+    return len(sources) == 1 and (left.table or right.table).casefold() == next(iter(sources)).casefold()
+
+
 def _projection_reads_source(expression: exp.Expression, scope: Scope) -> bool:
     if isinstance(expression, exp.Column):
         for alias, (_, source) in scope.selected_sources.items():
@@ -212,6 +326,10 @@ def _projection_reads_source(expression: exp.Expression, scope: Scope) -> bool:
         branches.append(expression.args.get("default") or exp.Null())
         if all(branch == branches[0] for branch in branches):
             return _projection_reads_source(branches[0], scope)
+    if isinstance(expression, exp.Nullif):
+        left, right = expression.this.unnest(), expression.expression.unnest()
+        if left == right or _same_column(left, right, scope):
+            return False
     if isinstance(expression, exp.Coalesce):
         first_value = expression.this.unnest()
         if isinstance(first_value, exp.Literal):
@@ -290,6 +408,206 @@ _IDENTIFIER_ENTITIES = {
     "plan": ("plan", "benefitplan"),
 }
 
+
+
+def _input_token(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.casefold())
+
+
+def is_prescriber_npi_runtime(name: str) -> bool:
+    owner, _, leaf = name.rpartition(".")
+    field = _input_token(leaf)
+    owner = _input_token(owner.rsplit(".", 1)[-1])
+    return field in {
+        "prescribernpi", "prescribingprovidernpi", "prescriberid411db", "prescribernationalprovideridentifier",
+    } or (
+        field in {"npi", "nationalprovideridentifier"}
+        and owner in {"prescriber", "prescriberseg", "prescribingprovider"}
+    )
+
+
+_INGREDIENT_IDENTIFIER_COLUMNS = {
+    "ndc": {"ndc", "ndckey", "ndccode"},
+    "gcn": {"gcn", "gcn_seqno", "gcnseqno"},
+    "hic3": {"hic3"},
+    "hicl": {"hicl", "hicl_seqno", "hiclseqno"},
+}
+_INGREDIENT_RUNTIME_FIELDS = {
+    "ndc": {"ingredientndc", "primaryingredientndc", "secondaryingredientndc", "compoundndc", "compoundndcforhistory"},
+    "gcn": {"compoundndcgcnseqno", "compoundndcgcnseqnoforhistory"},
+}
+_INGREDIENT_RECORD_PATH = re.compile(r"(?:^|\.)DrugsRequested:(?:_|\$[a-z0-9_]*)$", re.I)
+
+
+def is_ingredient_identifier_runtime(name: str, identifier: str) -> bool:
+    base_name = re.sub(r"_?:\$\$\d+$", "", name)
+    owner, _, leaf = base_name.rpartition(".")
+    field = _input_token(leaf)
+    if field in _INGREDIENT_RUNTIME_FIELDS.get(identifier, ()):
+        return True
+    if identifier == "ndc" and field == "compoundproductid489te":
+        return bool(re.search(r"\bCompoundIngredients:(?:_|\$[a-z0-9_]*)$", owner, re.I))
+    if identifier == "ndc" and not owner:
+        return bool(re.search(
+            r"\bCompoundSeg_CompoundIngredients,\$[a-z][a-z0-9_]*,compoundProductID_489_TE$", name, re.I
+        ))
+    if field not in {"code", "value"}:
+        return False
+    record_path, _, property_name = owner.rpartition(".")
+    properties = {"ndc": {"ndc"}, "gcn": {"gcn", "gcnseqno"}, "hic3": {"hic3"}, "hicl": {"hicl", "hiclseqno"}}
+    return _input_token(property_name) in properties[identifier] and bool(_INGREDIENT_RECORD_PATH.search(record_path))
+
+
+def _ingredient_input_issue(table: exp.Table, runtime_inputs: dict[str, str]) -> str | None:
+    ndc_lookup_tables = {"ndc_desi_mstr", "ndc_rebate_mstr", "ndc_mstr", "drugcoverage", "ndcmaintdetails"}
+    for identifier, columns in _INGREDIENT_IDENTIFIER_COLUMNS.items():
+        values = [
+            value for predicate in _lookup_predicates(table)
+            if (value := _predicate_value(predicate, table, columns)) is not None
+        ]
+        required_ndc = identifier == "ndc" and table.name.casefold() in ndc_lookup_tables
+        has_runtime = False
+        for value in values:
+            names = _runtime_names(value, runtime_inputs)
+            if names:
+                has_runtime = True
+                if any(not is_ingredient_identifier_runtime(name, identifier) for name in names):
+                    return f"The current ingredient lookup needs the indexed ingredient's {identifier.upper()} input"
+            elif not any(value.find_all(exp.Column)):
+                return f"The current ingredient lookup cannot use a fixed {identifier.upper()} identifier"
+        if required_ndc and not has_runtime:
+            return "The current ingredient lookup needs the indexed ingredient's NDC input"
+    return None
+
+
+def _lookup_predicates(table: exp.Table):
+    select = table.find_ancestor(exp.Select)
+    if select is None:
+        return
+    for predicate in _row_predicates(select):
+        yield from (
+            item for item in predicate.walk(prune=lambda node: isinstance(node, exp.Query))
+            if isinstance(item, (exp.EQ, exp.In, exp.Like))
+        )
+
+
+def _predicate_value(predicate: exp.Expression, table: exp.Table, columns: set[str]) -> exp.Expression | None:
+    sides = [(predicate.this, predicate)]
+    if isinstance(predicate, (exp.EQ, exp.Like)):
+        sides = [(predicate.left, predicate.right), (predicate.right, predicate.left)]
+    for target, value in sides:
+        if any(
+            column.name.casefold() in columns
+            and (not column.table or column.table.casefold() == table.alias_or_name.casefold())
+            for column in target.find_all(exp.Column)
+        ):
+            return value
+    return None
+
+
+def _allowed_override_types(predicate: exp.Expression, table: exp.Table) -> set[str] | None:
+    predicate = predicate.unnest()
+    if isinstance(predicate, (exp.And, exp.Or)):
+        left = _allowed_override_types(predicate.left, table)
+        right = _allowed_override_types(predicate.right, table)
+        if isinstance(predicate, exp.Or):
+            return left | right if left is not None and right is not None else None
+        if left is None:
+            return right
+        return left if right is None else left & right
+    if not isinstance(predicate, (exp.EQ, exp.In, exp.Like)):
+        return None
+    value = _predicate_value(predicate, table, {"type"})
+    if value is None:
+        return None
+    items = value.expressions if isinstance(value, exp.In) else [value.unnest()]
+    if not items or any(
+        not isinstance(item, exp.Literal) or not item.is_string or item.this.startswith(_RUNTIME_PREFIX)
+        for item in items
+    ):
+        return None
+    return {item.this.casefold() for item in items}
+
+
+def _override_types_match(table: exp.Table, names: set[str]) -> bool:
+    select = table.find_ancestor(exp.Select)
+    if select is None:
+        return False
+    constraints = [
+        values for predicate in _row_predicates(select)
+        if (values := _allowed_override_types(predicate, table)) is not None
+    ]
+    return bool(constraints) and set.intersection(*constraints) == {name.casefold() for name in names}
+
+
+def _step_input_issue(
+    statement: exp.Expression,
+    tables: list[exp.Table],
+    meaning: str,
+    runtime_inputs: dict[str, str],
+    supporting_context: str,
+) -> str | None:
+    if is_transaction_type_step(meaning):
+        projections = statement.selects
+        names = set().union(*(_runtime_names(projection, runtime_inputs) for projection in projections))
+        expected = {"transactiontype", "transactioncode", "transactioncodetype", "transactioncode103a3", "transactioncd103a3"}
+        if tables or not any(_input_token(name.rsplit(".", 1)[-1]) in expected for name in names):
+            return "The current transaction type check must project the submitted TransactionType runtime field"
+        if not all(
+            _runtime_names(projection, runtime_inputs) and all(
+                _input_token(name.rsplit(".", 1)[-1]) in expected
+                for name in _runtime_names(projection, runtime_inputs)
+            )
+            for projection in projections
+        ):
+            return "Return only the submitted transaction type for this step"
+
+    if uses_current_ingredient(meaning):
+        for table in tables:
+            if issue := _ingredient_input_issue(table, runtime_inputs):
+                return issue
+
+    if is_indexed_payer_reject_step(meaning):
+        reject_tables = [table for table in tables if table.name.casefold() == "ncpdp_reject_codes"]
+        if not reject_tables:
+            return "The current Other Payer Reject Code requires NCPDP_Reject_Codes and a single payer-and-code occurrence"
+        for table in reject_tables:
+            scoped_values = [
+                (predicate, value) for predicate in _lookup_predicates(table)
+                if (value := _predicate_value(predicate, table, {"reject_code"})) is not None
+            ]
+            if not scoped_values or not all(
+                isinstance(predicate, exp.EQ)
+                and any(
+                    re.search(r"COBOtherPayments:\$0\.OtherPayerRejectCds:\$1\.otherPayerRejectCd_472_6E$",
+                              name, re.I)
+                    for name in _runtime_names(value, runtime_inputs)
+                )
+                for predicate, value in scoped_values
+            ):
+                return "Filter reject_code by equality to the indexed current payer and reject occurrence, not the submitted-code list"
+
+    if is_prescriber_npi_step(meaning):
+        for table in tables:
+            values = [
+                value for predicate in _lookup_predicates(table)
+                if (value := _predicate_value(predicate, table, {"npi"})) is not None
+            ]
+            names = set().union(*(_runtime_names(value, runtime_inputs) for value in values))
+            prescriber_lookup = table.name.casefold() == "provider" or table.name.casefold().startswith(("prescriber", "prescribr"))
+            if (values or prescriber_lookup) and (
+                not names or any(not is_prescriber_npi_runtime(name) for name in names)
+            ):
+                return "Filter NPI using the submitted PrescriberNpi or prescriber field 411-DB"
+
+    names = _configured_override_names(meaning, supporting_context)
+    if names:
+        override_tables = [table for table in tables if table.name.casefold() == "drugoverrides"]
+        if not override_tables and _NAMED_OVERRIDE_REQUEST.search(meaning):
+            return "The configured drug override lookup must select from DrugOverrides"
+        if any(not _override_types_match(table, names) for table in override_tables):
+            return "Filter the drug override Type using the exact configured name: " + ", ".join(sorted(names))
+    return None
 
 def _runtime_type(name: str) -> str | None:
     components = [re.sub(r"[^a-z0-9]", "", part.casefold()) for part in name.split(".")]
@@ -443,6 +761,8 @@ def lookup_grounding_issue(
     sql: str,
     business_meaning: str,
     expected_return_fields: list[str] | None = None,
+    *,
+    supporting_context: str = "",
 ) -> str | None:
     """Identify SELECT proposals missing a data source required by the business fact."""
     sanitized = _OUTPUT_PLACEHOLDER.sub(f"'{_OUTPUT_LITERAL}'", sql)
@@ -468,6 +788,8 @@ def lookup_grounding_issue(
 
     if any(literal.this == _OUTPUT_LITERAL for literal in statement.find_all(exp.Literal)):
         return "The SELECT has no binding for its output projection"
+    if issue := _step_input_issue(statement, tables, business_meaning, runtime_inputs, supporting_context):
+        return issue
     for required_sources in required_lookup_source_groups(business_meaning):
         matching_tables = [table for table in tables if table.name.casefold() in required_sources]
         if not matching_tables:

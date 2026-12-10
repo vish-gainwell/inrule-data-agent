@@ -23,7 +23,8 @@ from .generator.generate import (
     _parse_generated_select,
     select_ddls,
 )
-from .sql_grounding import lookup_grounding_issue, requested_output_fields
+from .retrieval.querytext_shadow import expand_query_contract
+from .sql_grounding import lookup_grounding_issue, override_list_conflict, requested_output_fields
 
 _FIT_SYSTEM_PROMPT = """\
 You are a SQL fitness assessor for a pharmacy claims processing system.
@@ -193,7 +194,11 @@ def evaluate_input_data_query(
     step: Any,
     business_meaning: str,
     jurisdiction: str = "IL",
+    *,
+    supporting_context: str = "",
 ) -> dict | None:
+    if override_list_conflict(business_meaning, supporting_context):
+        return None
     extras = step.model_extra or {}
     input_dq = extras.get("input_data_query")
     if not input_dq:
@@ -202,15 +207,18 @@ def evaluate_input_data_query(
     query_text = (
         input_dq.get("query_text", "") if isinstance(input_dq, dict) else str(input_dq)
     )
-    sql = _resolve_output_projection(
-        query_text, input_dq.get("query_params") if isinstance(input_dq, dict) else None,
+    query_params = _deserialize_query_params(
+        input_dq.get("query_params") if isinstance(input_dq, dict) else None
     )
+    sql = expand_query_contract(query_text, query_params) or _resolve_output_projection(query_text, query_params)
     fields = extras.get("expected_return_fields")
     return_fields = requested_output_fields(
         fields if isinstance(fields, list) else None,
         extras.get("consumer_contract") or extras.get("expression"),
     )
-    if _parse_generated_select(sql) is None or lookup_grounding_issue(sql, business_meaning, return_fields):
+    if _parse_generated_select(sql) is None or lookup_grounding_issue(
+        sql, business_meaning, return_fields, supporting_context=supporting_context,
+    ):
         return None
 
     fit = assess_fit(business_meaning, sql, jurisdiction)
@@ -227,6 +235,7 @@ def evaluate_input_data_query(
             input_dq=input_dq,
             business_meaning=business_meaning,
             expected_return_fields=return_fields,
+            supporting_context=supporting_context,
             jurisdiction=jurisdiction,
         )
 
@@ -266,6 +275,7 @@ def evaluate_input_data_query(
                     input_dq=augmented_dq,
                     business_meaning=business_meaning,
                     expected_return_fields=return_fields,
+                    supporting_context=supporting_context,
                     jurisdiction=jurisdiction,
                 )
 
@@ -328,13 +338,16 @@ def _build_result(
     business_meaning: str,
     expected_return_fields: list[str] | None = None,
     skip_validation: bool = False,
+    supporting_context: str = "",
     jurisdiction: str = "IL",
 ) -> dict | None:
     query_params = _deserialize_query_params(
         input_dq.get("query_params", {}) if isinstance(input_dq, dict) else {}
     )
-    sql = _resolve_output_projection(query_text, query_params)
-    if lookup_grounding_issue(sql, business_meaning, expected_return_fields):
+    sql = expand_query_contract(query_text, query_params)
+    if sql is None or lookup_grounding_issue(
+        sql, business_meaning, expected_return_fields, supporting_context=supporting_context,
+    ):
         return None
     if skip_validation:
         validation_status = "PRODUCTION_APPROVED"

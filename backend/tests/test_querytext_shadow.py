@@ -62,7 +62,7 @@ def test_reuse_match_treats_rtrimmed_column_equality_as_equivalent():
     match = find_reuse_match(generated, {101: (query, ())})
 
     assert match is not None
-    assert match.proposed_query_params == {"ParamName": "7013_Reversal_Days"}
+    assert match.proposed_query_params == {"ParamName": "7013_Reversal_Days", ":output": "parameter_value"}
 
 
 def test_rtrim_normalization_does_not_hide_additional_predicates():
@@ -244,7 +244,7 @@ def test_reuse_match_binds_generic_parameter_and_returns_assignment_examples():
 
     assert match is not None
     assert match.data_query_id == 101
-    assert match.proposed_query_params == {"ParamName": "Medicare_Age_Years"}
+    assert match.proposed_query_params == {"ParamName": "Medicare_Age_Years", ":output": "PARAMETER_VALUE"}
     assert match.proposed_return_vals == ["PARAMETER_VALUE"]
     assert match.assignment_examples[0].data_package_name == "Edit 7200"
 
@@ -264,7 +264,7 @@ def test_reuse_match_binds_runtime_value_to_stored_parameter():
     match = find_reuse_match(generated, {102: (query, ())})
 
     assert match is not None
-    assert match.proposed_query_params == {"Ndckey": "{{ClaimTransaction.Ndc}}"}
+    assert match.proposed_query_params == {"Ndckey": "{{ClaimTransaction.Ndc}}", ":output": "NDCKey"}
 
 
 def test_api_returns_reuse_decision_with_query_params(monkeypatch):
@@ -301,7 +301,7 @@ def test_api_returns_reuse_decision_with_query_params(monkeypatch):
         "data_query_id": 101,
         "data_query_name": "NDCParams_ValueByName",
         "query_text": "select {{:output}} from ndcparameters (nolock) where parameter_name = '{{:ParamName}}'",
-        "query_params": {"ParamName": "Medicare_Age_Years"},
+        "query_params": {"ParamName": "Medicare_Age_Years", ":output": "PARAMETER_VALUE"},
         "return_vals": ["PARAMETER_VALUE"],
         "assignment_examples": [
             {
@@ -478,6 +478,7 @@ def test_reuse_match_binds_mixed_literal_and_runtime_drug_override_parameters():
     assert match is not None
     assert match.data_query_id == 68
     assert match.proposed_query_params == {
+        ":output": "COUNT(*)",
         "DrugOverrideType": "7672_Excluded",
         "Ndc": "{{ClaimTransaction.Ndc}}",
         "GcnSeqNo": "{{ClaimRequest.DrugRequested.GCNSeqNo.Code}}",

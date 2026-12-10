@@ -26,7 +26,14 @@ from ..semantic_query_hints import (
 )
 from ..sql_grounding import (
     has_service_date_window,
+    is_indexed_payer_reject_step,
+    is_ingredient_identifier_runtime,
+    is_prescriber_npi_runtime,
+    is_prescriber_npi_step,
+    is_transaction_type_step,
     lookup_grounding_issue,
+    override_list_conflict,
+    uses_current_ingredient,
     required_lookup_source_groups,
     requested_output_fields,
 )
@@ -134,7 +141,11 @@ Rules:
    - {incoming_hic3} means {{ClaimRequest.DrugRequested.HIC3.Code}}.
    - Current/selected compound ingredient NDC and Compound Product ID used as an NDC
      key mean {{IngredientNdc}}. Do not replace them with the transaction-level
-     {{ClaimTransaction.Ndc}}.
+     {{ClaimTransaction.Ndc}}. For alternate identifiers on the same indexed drug,
+     use {{ClaimRequest.DrugsRequested:$.GCNSeqNo.Code}} and
+     {{ClaimRequest.DrugsRequested:$.HIC3.Code}}, or an explicitly routed ingredient
+     input such as {{CompoundNdcGcnSeqNo}}. Do not use singular DrugRequested
+     claim-level paths for an ingredient. Return null when no scoped input is available.
    - {member_id}, {participant_id}, and resolved member id mean {{MemberId}}.
    - A submitted cardholder ID used to resolve a physical memid through enrollkeys,
      carriermemidhistory, or member.secondaryid means {{CardholderId}}. Do not label
@@ -575,6 +586,11 @@ def generate_query_result_for_step(
             }
         )
 
+    criteria_parts = [acceptance_criteria] if isinstance(acceptance_criteria, str) else acceptance_criteria or []
+    context = "\n".join([description or "", *criteria_parts])
+    if issue := override_list_conflict(business_meaning, context):
+        return result([], "AMBIGUOUS_CONFIGURATION", issue)
+
     try:
         ddl_texts = select_ddls(
             business_meaning,
@@ -697,7 +713,10 @@ def generate_query_result_for_step(
             seen_candidates.add(candidate_fingerprint)
 
             grounding_issue = lookup_grounding_issue(
-                sql, business_meaning, requested_output_fields(expected_return_fields, consumer_contract)
+                sql,
+                business_meaning,
+                requested_output_fields(expected_return_fields, consumer_contract),
+                supporting_context=context,
             )
             if grounding_issue:
                 last_failure_category = "NO_SUPPORTED_GROUNDED_QUERY"
@@ -955,6 +974,15 @@ WHERE d.Type = 'PkgBilling_Bypass'
 FROM InMemory.dbo.CONTRACT_TERM ct
 WHERE RTRIM(ct.ContractId) <> ''"""
 
+    if is_transaction_type_step(business_meaning):
+        return "SELECT {{HRXRequest.TransactionHdr.transactionCd_103_A3}} AS TransactionType"
+
+    if "hrx.dbo.ncpdp_reject_codes" in tables and is_indexed_payer_reject_step(business_meaning):
+        return """SELECT RTRIM(rc.reject_code) AS NcpdpRejectCode
+FROM HRX.dbo.NCPDP_Reject_Codes rc WITH (NOLOCK)
+WHERE rc.reject_code = {{HrxTransaction.ClaimDetail.COBOtherPaymentsSeg.COBOtherPayments:$0.OtherPayerRejectCds:$1.otherPayerRejectCd_472_6E}}
+  AND {{DateOfService}} BETWEEN rc.effdate AND rc.termdate"""
+
     if (
         "hrx.dbo.ncpdp_reject_codes" in tables
         and re.search(r"\bncpdp\b[^.\n]{0,80}\breject[-_ ]?code", meaning)
@@ -988,7 +1016,7 @@ ORDER BY nmd.EffDate DESC, nmd.ChangedDate DESC,
     ):
         ndc_input = (
             "{{IngredientNdc}}"
-            if "compound ingredient" in meaning
+            if uses_current_ingredient(business_meaning)
             else "{{ClaimTransaction.Ndc}}"
         )
         return f"""SELECT TOP (1)
@@ -2279,10 +2307,11 @@ def _find_atomic_source_guard_artifacts(
     if re.search(r"\bgcn\b", task_without_gcn_sequence, re.I):
         column = r"gcn" if any(item[0] == "GCN SeqNo" for item in identifiers) else r"gcn_?seqno"
         identifiers.insert(2, ("GCN", "", column, r".*gcn.*"))
+    ingredient_scope = uses_current_ingredient(task)
     explicit = (
         len(identifiers) > 1
         and re.search(r"\bdrug\s+override|\bdrugoverrides\b", task, re.I)
-        and re.search(r"\b(?:match(?:ed|es|ing)?|by|using)\b", task, re.I)
+        and (ingredient_scope or re.search(r"\b(?:match(?:ed|es|ing)?|by|using)\b", task, re.I))
     )
     if explicit:
         sources = tables(r"drugoverrides")
@@ -2293,10 +2322,22 @@ def _find_atomic_source_guard_artifacts(
             unqualified = len(tables(r".*")) == 1
 
             def identifier(node: Any) -> str | None:
-                return next((
-                    label for label, _, column, runtime in identifiers
-                    if eq_runtime(node, source, column, runtime, unqualified)
-                ), None)
+                if not ingredient_scope:
+                    return next((
+                        label for label, _, column, runtime in identifiers
+                        if eq_runtime(node, source, column, runtime, unqualified)
+                    ), None)
+                if not isinstance(node, exp.EQ):
+                    return None
+                ingredient_roles = {"NDC": "ndc", "GCN": "gcn", "GCN SeqNo": "gcn", "HICL_SeqNO": "hicl", "HIC3": "hic3"}
+                for label, _, column, _ in identifiers:
+                    for field, value in ((node.left, node.right), (node.right, node.left)):
+                        if not owns(field, source, column, unqualified):
+                            continue
+                        names = _expression_runtime_names(value, runtimes)
+                        if len(names) == 1 and is_ingredient_identifier_runtime(names[0], ingredient_roles[label]):
+                            return label
+                return None
 
             exact = False
             found: set[str] = set()
@@ -3388,14 +3429,18 @@ def _find_required_business_concept_artifacts(
         if compound_max_day_dose_source and label == "quantity":
             continue
         search_sql = where_sql if label == "provider scope" else normalized_sql
+        has_concept = bool(re.search(sql_pattern, search_sql, re.IGNORECASE))
+        if label == "provider scope" and is_prescriber_npi_step(business_meaning):
+            has_concept = any(
+                is_prescriber_npi_runtime(name)
+                for name in re.findall(r"\{\{([^}]+)\}\}", where_sql)
+            )
         consumer_owns_concept = bool(
             consumer_contract
             and label in {"quantity", "days supply"}
             and re.search(sql_pattern, consumer_contract, re.IGNORECASE)
         )
-        if not consumer_owns_concept and not re.search(
-            sql_pattern, search_sql, re.IGNORECASE
-        ):
+        if not consumer_owns_concept and not has_concept:
             artifacts.append(f"required business concept '{label}' is absent from the SQL")
     if re.search(r"\bndc\s*maint(?:enance)?\s*details\b|\bndcmaintdetails\b", business_meaning, re.IGNORECASE) and not re.search(
         r"\bndcmaintdetails\b", normalized_sql, re.IGNORECASE
@@ -3964,11 +4009,13 @@ def _find_required_business_concept_artifacts(
             artifacts.append(
                 "NCPDP reject master lookup does not return reject_code values"
             )
-        if not re.search(
-            r"\b(?:[a-z_][a-z0-9_]*\.)?reject_code\s+in\s*"
-            r"\(\s*\[\[[^]]*submitted[^]]*reject[^]]*codes?[^]]*\]\]\s*\)",
-            normalized_sql,
-        ):
+        reject_scope = (
+            r"\breject_code\s*=\s*'?\{\{[^}]*cobotherpayments:\$0\.otherpayerrejectcds:\$1"
+            r"\.otherpayerrejectcd_472_6e\}\}"
+            if is_indexed_payer_reject_step(business_meaning)
+            else r"\breject_code\s+in\s*\(\s*\[\[[^]]*submitted[^]]*reject[^]]*codes?[^]]*\]\]\s*\)"
+        )
+        if not re.search(reject_scope, normalized_sql):
             artifacts.append(
                 "NCPDP reject master lookup is not scoped to submitted reject codes"
             )
