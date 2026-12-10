@@ -11,8 +11,10 @@ from typing import Iterable
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ParseError, TokenError
+from sqlglot.errors import OptimizeError, ParseError, TokenError
 from sqlglot.expressions import Expression
+
+from ..sql_grounding import query_source_tables
 
 _DB_ID_DATABASE = {
     0: "inmemory",
@@ -245,9 +247,9 @@ def extract_pattern(sql: str, db_id: int | None = None) -> QueryPattern | None:
     default_database = _DB_ID_DATABASE.get(db_id) if db_id is not None else None
     try:
         statement = sqlglot.parse_one(_sentinelize(sql), read="tsql")
-    except (ParseError, TokenError, ValueError):
-        return None
-    if not isinstance(statement, (exp.Select, exp.Union)):
+        if not isinstance(statement, (exp.Select, exp.Union)) or not query_source_tables(statement):
+            return None
+    except (OptimizeError, ParseError, TokenError, ValueError):
         return None
     tables = tuple(
         sorted({_canonical_table(table, default_database) for table in statement.find_all(exp.Table)})

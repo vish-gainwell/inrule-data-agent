@@ -38,6 +38,13 @@ def test_strict_match_translates_runtime_placeholder_dialect(monkeypatch):
     assert match.data_query_id == 5
 
 
+def test_reuse_skips_constant_cte_with_no_source():
+    stub = "WITH source AS (SELECT 0 AS Value) SELECT COUNT(*) AS MatchCount FROM source"
+    query = StoredQueryText(42, "ConstantCount", 1, stub)
+    assert extract_pattern(stub, 1) is None
+    assert find_reuse_match(stub, {42: (query, ())}) is None
+
+
 def test_reuse_match_treats_rtrimmed_column_equality_as_equivalent():
     query = StoredQueryText(
         101,
@@ -429,11 +436,8 @@ def test_reuse_corpus_falls_back_to_templates_without_assignment_permissions(tmp
             return self.rows
 
     class FakeConnection:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            return None
+        def close(self):
+            pass
 
         def cursor(self):
             return FakeCursor()

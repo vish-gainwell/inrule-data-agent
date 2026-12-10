@@ -176,6 +176,9 @@ def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str
 
         extras = step.model_extra or {}
         query_task = _query_task_for_step(step)
+        edit_id = re.fullmatch(r"(?:EditRule_)?([0-9]+)", request.edit_id.strip(), re.I)
+        if edit_id and re.search(r"\bthis edit\b", query_task, re.I):
+            query_task += f"\nCurrent edit identifier: {edit_id.group(1)}"
 
         if str(extras.get("data_query_decision", "")).lower() == "inconclusive":
             result = {

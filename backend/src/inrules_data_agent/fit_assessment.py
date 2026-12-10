@@ -20,8 +20,10 @@ from .generator.generate import (
     _find_output_shape_artifacts,
     _find_required_business_concept_artifacts,
     _find_deterministic_selection_artifacts,
+    _parse_generated_select,
     select_ddls,
 )
+from .sql_grounding import lookup_grounding_issue, requested_output_fields
 
 _FIT_SYSTEM_PROMPT = """\
 You are a SQL fitness assessor for a pharmacy claims processing system.
@@ -200,10 +202,18 @@ def evaluate_input_data_query(
     query_text = (
         input_dq.get("query_text", "") if isinstance(input_dq, dict) else str(input_dq)
     )
-    if not query_text.strip():
+    sql = _resolve_output_projection(
+        query_text, input_dq.get("query_params") if isinstance(input_dq, dict) else None,
+    )
+    fields = extras.get("expected_return_fields")
+    return_fields = requested_output_fields(
+        fields if isinstance(fields, list) else None,
+        extras.get("consumer_contract") or extras.get("expression"),
+    )
+    if _parse_generated_select(sql) is None or lookup_grounding_issue(sql, business_meaning, return_fields):
         return None
 
-    fit = assess_fit(business_meaning, query_text, jurisdiction)
+    fit = assess_fit(business_meaning, sql, jurisdiction)
     if fit is None:
         return None
     original_query = query_text
@@ -216,6 +226,7 @@ def evaluate_input_data_query(
             original_query=original_query,
             input_dq=input_dq,
             business_meaning=business_meaning,
+            expected_return_fields=return_fields,
             jurisdiction=jurisdiction,
         )
 
@@ -254,6 +265,7 @@ def evaluate_input_data_query(
                     original_query=original_query,
                     input_dq=augmented_dq,
                     business_meaning=business_meaning,
+                    expected_return_fields=return_fields,
                     jurisdiction=jurisdiction,
                 )
 
@@ -298,6 +310,14 @@ def _deserialize_query_params(raw: Any) -> dict:
     return {}
 
 
+def _resolve_output_projection(sql: str, raw_params: Any) -> str:
+    """Expand the stored projection binding for analysis without changing QueryText."""
+    for name, value in _deserialize_query_params(raw_params).items():
+        if name.lstrip(":").casefold() == "output" and isinstance(value, str) and value.strip():
+            return re.sub(r"\{\{:output\}\}", lambda _: value, sql, flags=re.I)
+    return sql
+
+
 def _build_result(
     *,
     reuse_decision: str,
@@ -306,9 +326,16 @@ def _build_result(
     original_query: str,
     input_dq: Any,
     business_meaning: str,
+    expected_return_fields: list[str] | None = None,
     skip_validation: bool = False,
     jurisdiction: str = "IL",
 ) -> dict | None:
+    query_params = _deserialize_query_params(
+        input_dq.get("query_params", {}) if isinstance(input_dq, dict) else {}
+    )
+    sql = _resolve_output_projection(query_text, query_params)
+    if lookup_grounding_issue(sql, business_meaning, expected_return_fields):
+        return None
     if skip_validation:
         validation_status = "PRODUCTION_APPROVED"
         review_warnings: list[str] = []
@@ -316,7 +343,7 @@ def _build_result(
         ddl_statements = select_ddls(business_meaning, jurisdiction=jurisdiction)
         ddl_context = "\n".join(ddl_statements) if ddl_statements else ""
         validation_status, review_warnings = _validate_fit_sql(
-            query_text, business_meaning, ddl_context,
+            sql, business_meaning, ddl_context,
         )
         if validation_status != "VALIDATED":
             print(
@@ -327,9 +354,6 @@ def _build_result(
 
     data_query_id = input_dq.get("data_query_id") if isinstance(input_dq, dict) else None
     data_query_name = input_dq.get("data_query_name") if isinstance(input_dq, dict) else None
-    query_params = _deserialize_query_params(
-        input_dq.get("query_params", {}) if isinstance(input_dq, dict) else {}
-    )
     return_vals = input_dq.get("return_vals", []) if isinstance(input_dq, dict) else []
     return {
         "reuse_decision": reuse_decision,

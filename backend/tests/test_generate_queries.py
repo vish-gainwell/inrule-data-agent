@@ -19,6 +19,8 @@ from inrules_data_agent.generator.generate import (
     _find_atomic_source_guard_artifacts,
     _find_deterministic_selection_artifacts,
     _find_invalid_sql_artifacts,
+    _find_invalid_column_refs,
+    _find_invalid_table_refs,
     _find_output_name_artifacts,
     _find_required_business_concept_artifacts,
     _find_runtime_column_mapping_artifacts,
@@ -153,7 +155,7 @@ def test_local_inside_kubernetes_fails_closed(monkeypatch):
 def test_local_mo_fails_closed(monkeypatch):
     monkeypatch.setenv("ENVIRONMENT", "LOCAL")
 
-    with pytest.raises(EnvironmentError, match="supports IL and LA only, not MO"):
+    with pytest.raises(EnvironmentError, match="supports IL, LA and BASE only, not MO"):
         generate_module._call_configured_provider(
             "Load a value", "DDL", jurisdiction="MO"
         )
@@ -570,7 +572,7 @@ def test_draft_mode_retries_model_null_with_runtime_placeholder_instruction():
         ) as call_bedrock,
     ):
         result = generate_query_result_for_step(
-            "Determine whether a system-related condition prevents processing.",
+            "Return the supplied runtime input indicating whether processing is halted.",
             description="Processing halted due to a system condition.",
             acceptance_criteria="Stop when processing cannot continue.",
             draft_mode=True,
@@ -579,15 +581,191 @@ def test_draft_mode_retries_model_null_with_runtime_placeholder_instruction():
     assert result["queries"] == [candidate]
     assert result["validation_status"] == "DRAFT_REQUIRES_REVIEW"
     repair_feedback = call_bedrock.call_args_list[1].args[2]
-    assert "do not return null" in repair_feedback
     assert "authoritative business meaning" in repair_feedback
     assert "do not use irAuthor contracts" in repair_feedback
-    assert "maximum available grounded DDL facts" in repair_feedback
-    assert "tableless SELECT only when no DDL table maps" in repair_feedback
+    assert "actual source for a database lookup" in repair_feedback
+    assert "Return null if the required source is unavailable" in repair_feedback
 
 
-def test_draft_mode_returns_safe_runtime_only_select_with_warning():
-    candidate = "SELECT {{PrescriberIdQualifier}} AS PrescriberIdQualifier"
+@pytest.mark.parametrize("sql", [
+    "SELECT CAST(0 AS int) AS MatchCount",
+    "SELECT CAST(NULL AS int) AS MatchCount",
+    "SELECT COUNT(*) AS MatchCount FROM (SELECT 0 AS Value) AS x",
+    "SELECT COALESCE(NULL, 0) AS MatchCount /* FROM HRX.dbo.KnownTable {{Ignored}} */",
+    "SELECT 0 AS MatchCount WHERE {{RequestedValue}} IS NOT NULL",
+    "WITH stub AS (SELECT 0 AS Value) SELECT COUNT(*) AS MatchCount FROM stub",
+])
+def test_draft_reports_unresolved_for_constant_only_sql(sql):
+    ddl = "CREATE TABLE [HRX].[dbo].[KnownTable] ([Id] int NULL);"
+    with (
+        patch("inrules_data_agent.generator.generate.select_ddls", return_value=[ddl]),
+        patch("inrules_data_agent.generator.generate._call_bedrock", return_value=sql),
+    ):
+        response = TestClient(create_app()).post("/generate_queries", json={
+            "edit_id": "source-free-test",
+            "steps": [{
+                "step_number": 1,
+                "business_meaning": "Count matching records from the available lookup source.",
+                "requires_data_query": True,
+            }],
+        })
+
+    body = response.json()
+    result = body["step_queries"][0]
+    assert body["unmatched_steps"] == [1]
+    assert result["queries"] == []
+    assert result["data_query"] is None
+    assert result["failure_category"] == "NO_SUPPORTED_GROUNDED_QUERY"
+
+
+@pytest.mark.parametrize("meaning,stub", [
+    ("Check for an active provider attribute record.", "SELECT COUNT(*) AS MatchCount FROM HRX.dbo.KnownTable"),
+    ("Check for an active member bypass entry.", "SELECT {{MemberBypassCount}} AS MatchCount"),
+    ("Count active NDC rebate agreements.", "SELECT COUNT(*) AS MatchCount FROM HRX.dbo.KnownTable"),
+    ("Check for an active NDC_Rebate_Mstr agreement.", "SELECT {{RebateMatchCount}} AS MatchCount"),
+    ("Determine whether the drug has a rebate.", "SELECT Id AS ProviderId FROM HRX.dbo.KnownTable"),
+    ("Retrieve a historical authorization record for the incoming claim.", "SELECT {{ClaimId}} AS ClaimId"),
+    ("The resolved member has a valid Date of Death before the Eligibility Request date.", "SELECT {{DateOfService}} AS DateOfService"),
+    ("Return the current claim NDC.", "SELECT {{:output}} AS Ndc"),
+])
+def test_draft_requires_lookup_source_named_by_the_business_fact(meaning, stub):
+    with (
+        patch(
+            "inrules_data_agent.generator.generate.select_ddls",
+            return_value=["CREATE TABLE [HRX].[dbo].[KnownTable] ([Id] int NULL);"],
+        ),
+        patch("inrules_data_agent.generator.generate._call_bedrock", return_value=stub),
+    ):
+        result = generate_query_result_for_step(meaning, draft_mode=True)
+    assert result["queries"] == []
+    assert result["failure_category"] == "NO_SUPPORTED_GROUNDED_QUERY"
+
+
+def test_draft_retries_constant_candidate_and_accepts_grounded_aggregate():
+    source = "HRX.dbo.KnownTable"
+    candidate = f"SELECT COALESCE(COUNT(*), 0) AS MatchCount FROM {source} WITH (NOLOCK)"
+    with (
+        patch(
+            "inrules_data_agent.generator.generate.select_ddls",
+            return_value=[f"CREATE TABLE {source} ([Id] int NULL);"],
+        ),
+        patch(
+            "inrules_data_agent.generator.generate._call_bedrock",
+            side_effect=["SELECT CAST(0 AS int) AS MatchCount", candidate],
+        ) as call_bedrock,
+    ):
+        result = generate_query_result_for_step("Count available lookup records.", draft_mode=True)
+    assert result["queries"] == [candidate]
+    assert source.casefold() in call_bedrock.call_args.args[2].casefold()
+
+
+def test_draft_rejects_provider_id_only_even_with_provider_attribute_join():
+    ddl = [
+        "CREATE TABLE plandata_rx_production.dbo.provider ([provid] varchar(15), [npi] varchar(10));",
+        "CREATE TABLE plandata_rx_production.dbo.providerattribute ([provid] varchar(15), [attributeid] varchar(15));",
+    ]
+    candidate = (
+        "SELECT p.provid AS ProviderId FROM plandata_rx_production.dbo.provider p "
+        "JOIN plandata_rx_production.dbo.providerattribute a ON a.provid = p.provid "
+        "WHERE p.npi = {{BillingProviderNpi}}"
+    )
+    with (
+        patch("inrules_data_agent.generator.generate.select_ddls", return_value=ddl),
+        patch("inrules_data_agent.generator.generate._call_bedrock", return_value=candidate),
+    ):
+        result = generate_query_result_for_step(
+            "Check for a ProviderAttribute PayerID record for the billing provider.",
+            draft_mode=True,
+        )
+    assert result["queries"] == []
+    assert result["failure_category"] == "NO_SUPPORTED_GROUNDED_QUERY"
+
+
+@pytest.mark.parametrize("source,key,projection,predicate,meaning,expected", [
+    ("providerattribute", "provid", "1 AS Found", " AND a.attributeid = {{AttributeId}}", "Check for a provider attribute record.", True),
+    ("memberattribute", "memid", "COUNT(*) AS MatchCount", "", "Check for a member attribute record.", False),
+    ("memberattribute", "memid", "COUNT(*) AS MatchCount", " AND a.attributeid = {{AttributeId}}", "Check for a member attribute record.", True),
+    ("memberattribute", "memid", "a.thevalue AS MemberAttributeValue", "", "Return the member attribute value.", True),
+])
+def test_draft_requires_attribute_fact_in_an_output_or_existence_predicate(
+    source, key, projection, predicate, meaning, expected,
+):
+    candidate = (
+        f"SELECT {projection} FROM plandata_rx_production.dbo.{source} a WITH (NOLOCK) "
+        f"WHERE a.{key} = {{{{SubjectId}}}}{predicate}"
+    )
+    with patch("inrules_data_agent.generator.generate._call_bedrock", return_value=candidate):
+        result = generate_query_result_for_step(meaning, draft_mode=True)
+    assert result["queries"] == ([candidate] if expected else [])
+    if not expected:
+        assert result["failure_category"] == "NO_SUPPORTED_GROUNDED_QUERY"
+
+
+def test_packaged_schemas_include_attribute_and_rebate_lookup_sources(monkeypatch):
+    monkeypatch.setenv("QDRANT_ENABLED", "false")
+    ddl = "\n".join(select_ddls("Check for a lookup record."))
+    for source, sql in (
+        ("[plandata_rx_production].[dbo].[providerattribute]", "SELECT a.thevalue FROM plandata_rx_production.dbo.providerattribute a WHERE a.attributeid = {{AttributeId}}"),
+        ("[plandata_rx_production].[dbo].[memberattribute]", "SELECT a.thevalue FROM plandata_rx_production.dbo.memberattribute a WHERE {{DateOfService}} BETWEEN a.effdate AND a.termdate"),
+        ("[HRX].[dbo].[NDC_Rebate_Mstr]", "SELECT a.Rebate FROM HRX.dbo.NDC_Rebate_Mstr a WHERE a.NDCKey = {{NDC}} AND {{DateOfService}} BETWEEN a.EffDate AND a.EndDate"),
+    ):
+        assert f"CREATE TABLE {source}" in ddl
+        assert _find_invalid_table_refs(sql, ddl) == []
+        assert _find_invalid_column_refs(sql, ddl) == []
+
+
+def test_target_lookup_schema_is_available_when_retrieval_omits_it():
+    retrieved = "CREATE TABLE [HRX].[dbo].[NDC_Mstr] ([NDCKey] char(11));"
+    with patch(
+        "inrules_data_agent.generator.generate.retrieve_schema_ddls", return_value=[retrieved]
+    ):
+        ddls = select_ddls("Check for an active NDC rebate agreement.")
+    assert retrieved in ddls
+    assert any("CREATE TABLE [HRX].[dbo].[NDC_Rebate_Mstr]" in ddl for ddl in ddls)
+
+
+def test_api_provides_edit_id_to_member_bypass_lookup():
+    sql = (
+        "SELECT COUNT(*) AS MatchCount FROM HRX.dbo.MemberExclusion WITH (NOLOCK) "
+        "WHERE Memid = {{MemberId}} AND Type = 'Bypass' AND Value = '1234' "
+        "AND {{DateOfService}} BETWEEN EffDate AND TermDate"
+    )
+    with patch("inrules_data_agent.generator.generate._call_bedrock", return_value=sql) as provider:
+        body = TestClient(create_app()).post("/generate_queries", json={
+            "edit_id": "EditRule_1234",
+            "steps": [{
+                "step_number": 1,
+                "business_meaning": "Check for an active member bypass entry for this edit.",
+                "requires_data_query": True,
+            }],
+        }).json()
+    assert body["step_queries"][0]["queries"] == [sql]
+    assert "Current edit identifier: 1234" in provider.call_args.args[0]
+
+
+def test_draft_retries_provider_attribute_when_configured_value_is_hardcoded():
+    source = "[plandata_rx_production].[dbo].[providerattribute]"
+    stale = f"SELECT COUNT(*) AS MatchCount FROM {source} a WITH (NOLOCK) WHERE a.thevalue = '40'"
+    repaired = stale.replace("'40'", "{{ConfiguredAttributeValue}}")
+    with patch(
+        "inrules_data_agent.generator.generate._call_bedrock", side_effect=[stale, repaired]
+    ) as provider:
+        result = generate_query_result_for_step(
+            "Count ProviderAttribute records where the attribute value equals the configured category value.",
+            draft_mode=True,
+        )
+    assert result["queries"] == [repaired]
+    assert "configured attribute value" in provider.call_args.args[2]
+
+
+@pytest.mark.parametrize("candidate,meaning", [
+    ("SELECT {{PrescriberIdQualifier}} AS PrescriberIdQualifier", "Confirm the submitted Prescriber ID Qualifier indicates NPI."),
+    ("SELECT [[SubmittedCodes]] AS Codes", "Return the submitted claim codes supplied as a runtime collection."),
+    ("SELECT {{BatchClaimIndicator}} AS BatchClaimIndicator", "The claim is not a batch claim."),
+    ("SELECT {{ClaimTransaction.Ndc}} AS Ndc", "Current claim NDC"),
+    ("SELECT {{Member.MemberId}} AS MemberId", "The resolved member identifier"),
+])
+def test_draft_mode_returns_safe_runtime_only_select_with_warning(candidate, meaning):
     with (
         patch(
             "inrules_data_agent.generator.generate.select_ddls",
@@ -599,7 +777,7 @@ def test_draft_mode_returns_safe_runtime_only_select_with_warning():
         ),
     ):
         result = generate_query_result_for_step(
-            "Confirm the submitted Prescriber ID Qualifier indicates NPI.",
+            meaning,
             draft_mode=True,
         )
 
@@ -1513,14 +1691,14 @@ def test_incoming_pharmacy_claim_wording_requires_provider_scope():
             "SELECT COUNT(*) AS SpenddownParameterCount FROM HRX.dbo.NDCParameters WITH (NOLOCK)",
             "CREATE TABLE HRX.dbo.NDCParameters (PARAMETER_NAME varchar(50));",
             'GetDataQueryIntFunc(FieldName:"SpenddownMemberAttributeCount")',
-            "member-attribute task is missing the memberattribute source",
+            "The lookup requires its data source: memberattribute",
         ),
         (
             "Count the current member's configured OBRA member attribute active on DateOfService.",
             "SELECT COUNT(*) AS ObraParameterCount FROM HRX.dbo.NDCParameters WITH (NOLOCK)",
             "CREATE TABLE HRX.dbo.NDCParameters (PARAMETER_NAME varchar(50));",
             'GetDataQueryIntFunc(FieldName:"ObraMemberAttributeCount")',
-            "member-attribute task is missing the memberattribute source",
+            "The lookup requires its data source: memberattribute",
         ),
         (
             "Count member medical diagnosis history in the configured Cancer lookback from DateOfService.",
@@ -1534,7 +1712,7 @@ def test_incoming_pharmacy_claim_wording_requires_provider_scope():
             "SELECT COUNT(*) AS PaceAttributeConfigCount FROM HRX.dbo.NDCParameters WITH (NOLOCK)",
             "CREATE TABLE HRX.dbo.NDCParameters (PARAMETER_NAME varchar(50));",
             'GetDataQueryIntFunc(FieldName:"PaceMemberAttributeMatchCount")',
-            "member-attribute task is missing the memberattribute source",
+            "The lookup requires its data source: memberattribute",
         ),
         (
             "Count active DrugOverrides rows matched by NDC, GcnSeqNo, GCN, HICL_SeqNO, or HIC3.",
@@ -1568,7 +1746,11 @@ def test_generation_never_validates_incomplete_atomic_business_coverage(
         )
 
     assert result["validation_status"] != "VALIDATED"
-    if draft_mode:
+    if expected_warning.startswith("The lookup requires its data source:"):
+        assert result["queries"] == []
+        assert result["failure_category"] == "NO_SUPPORTED_GROUNDED_QUERY"
+        assert result["failure_reason"] == expected_warning
+    elif draft_mode:
         assert result["queries"] == [candidate]
         assert expected_warning in result["review_warnings"]
     else:
@@ -2139,7 +2321,7 @@ def test_atomic_guard_uses_only_one_selected_acceptance_criterion():
     assert _find_atomic_source_guard_artifacts(candidate, meaning, [criterion, criterion]) == []
 
 
-def test_atomic_guard_strict_rejects_while_draft_requires_review():
+def test_atomic_guard_rejects_missing_member_attribute_source_in_both_modes():
     meaning = "The current member has an active member attribute on the date of service."
     ddl = (
         "CREATE TABLE [HRX].[dbo].[NDCParameters] "
@@ -2158,12 +2340,10 @@ def test_atomic_guard_strict_rejects_while_draft_requires_review():
         draft = generate_query_result_for_step(meaning, draft_mode=True)
 
     assert strict["queries"] == []
-    assert strict["failure_category"] == "VALIDATION_REJECTED"
-    assert draft["queries"] == [candidate]
-    assert draft["validation_status"] == "DRAFT_REQUIRES_REVIEW"
-    assert "current member-attribute lookup has no supported memberattribute source" in draft[
-        "review_warnings"
-    ]
+    assert strict["failure_category"] == "NO_SUPPORTED_GROUNDED_QUERY"
+    assert draft["queries"] == []
+    assert draft["failure_category"] == "NO_SUPPORTED_GROUNDED_QUERY"
+    assert "memberattribute" in draft["failure_reason"].casefold()
 
 
 def test_reject_code_configuration_list_stays_effective_and_occurrence_independent():
@@ -4442,7 +4622,9 @@ def test_select_ddls_includes_dto_derived_in_memory_tables():
 def test_select_ddls_without_table_keywords_returns_all_packaged_schemas():
     ddls = select_ddls("Completely unknown data requirement")
 
-    assert len(ddls) == 64
+    assert len(ddls) == len(
+        generate_module._read_all_in_memory_schema_files() + generate_module._read_all_schema_files()
+    )
     joined = "\n".join(ddls)
     assert "[HRX].[dbo].[NCPDP_Reject_Codes]" in joined
     assert "[HRX].[dbo].[step_therapy_drug]" in joined
@@ -5631,3 +5813,22 @@ def test_api_step_without_input_data_query_uses_current_path():
 
     assert response.status_code == 200
     generate_step.assert_called_once()
+
+@pytest.mark.parametrize("draft_mode", [False, True])
+def test_generation_repairs_a_fixed_requested_count_next_to_real_data(draft_mode):
+    source = "HRX.dbo.MemberExclusion"
+    rejected = f"SELECT 0 AS MatchCount, m.Memid FROM {source} m"
+    corrected = f"SELECT COUNT(*) AS MatchCount FROM {source} WITH (NOLOCK)"
+    with (
+        patch(
+            "inrules_data_agent.generator.generate.select_ddls",
+            return_value=[f"CREATE TABLE {source} ([Memid] int NOT NULL);"],
+        ),
+        patch(
+            "inrules_data_agent.generator.generate._call_bedrock",
+            side_effect=[rejected, corrected],
+        ) as model_call,
+    ):
+        result = generate_query_result_for_step("Count member bypass entries.", draft_mode=draft_mode)
+    assert result["queries"] == [corrected]
+    assert "independent of its source rows" in model_call.call_args.args[2]
