@@ -519,3 +519,5 @@ def create_app() -> FastAPI:
             return JSONResponse(status_code=500, content={"error": str(exc)})
 
     return app
+
+app = create_app()
