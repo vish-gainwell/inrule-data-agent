@@ -23,6 +23,7 @@ from .retrieval.querytext_shadow import (
     propose_new_data_query,
     reuse_matching_enabled,
 )
+from .sql_executor import get_sql_executor, get_executor_mode, get_all_executor_modes
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
@@ -460,7 +461,11 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "data_agent_runtime": _data_agent_runtime()}
+        return {
+            "status": "ok",
+            "data_agent_runtime": _data_agent_runtime(),
+            "sql_executor_modes": get_all_executor_modes(),
+        }
 
     @app.post("/generate_queries")
     def generate_queries(request: GenerateQueriesRequest) -> dict[str, Any]:
@@ -472,6 +477,20 @@ def create_app() -> FastAPI:
 
     @app.post("/execute_query")
     def execute_query(request: ExecuteQueryRequest) -> dict[str, Any]:
+        """
+        Execute SQL query with automatic routing based on configuration.
+
+        Routing is controlled by environment variables:
+        - {STATE}_SQL_EXECUTOR_MODE=direct|mcp (e.g., MO_SQL_EXECUTOR_MODE=mcp)
+        - SQL_EXECUTOR_MODE=direct (global default, preserves original behavior)
+
+        When mode is "direct" (default):
+            Uses {STATE}_GROUNDTRUTH_SQL_* vars with pymssql (original behavior)
+
+        When mode is "mcp":
+            Routes through MCP server using X-Tenant-Id header
+            Requires: MCP_SERVER_URL, {STATE}_MCP_TENANT_ID
+        """
         sql = substitute_placeholders(request.sql, request.params)
         if not sql.lstrip().lower().startswith("select"):
             return JSONResponse(
@@ -485,31 +504,20 @@ def create_app() -> FastAPI:
                 },
             )
 
-        start = time.perf_counter()
         try:
-            conn = _db_connect(request.jurisdiction, timeout=30)
-            try:
-                cursor = conn.cursor()
-                cursor.execute(sql)
-                columns = [col[0] for col in cursor.description or []]
-                rows = [
-                    [_json_safe(value) for value in row]
-                    for row in cursor.fetchmany(500)
-                ]
-            finally:
-                conn.close()
+            # Use pluggable SQL executor - routes based on {STATE}_SQL_EXECUTOR_MODE
+            # Default is "direct" which preserves original behavior
+            executor = get_sql_executor(request.jurisdiction)
+            result = executor.execute(sql, max_rows=500)
+            return {
+                "columns": result.columns,
+                "rows": result.rows,
+                "row_count": result.row_count,
+                "execution_ms": result.execution_ms,
+            }
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": str(exc)})
 
-        execution_ms = int((time.perf_counter() - start) * 1000)
-        return {
-            "columns": columns,
-            "rows": rows,
-            "row_count": len(rows),
-            "execution_ms": execution_ms,
-        }
-
     return app
-
 
 app = create_app()
