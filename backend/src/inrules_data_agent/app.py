@@ -23,6 +23,7 @@ from .retrieval.querytext_shadow import (
     propose_new_data_query,
     reuse_matching_enabled,
 )
+from .sql_executor import get_sql_executor, get_executor_mode, get_all_executor_modes
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
@@ -460,7 +461,11 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "data_agent_runtime": _data_agent_runtime()}
+        return {
+            "status": "ok",
+            "data_agent_runtime": _data_agent_runtime(),
+            "sql_executor_modes": get_all_executor_modes(),
+        }
 
     @app.post("/generate_queries")
     def generate_queries(request: GenerateQueriesRequest) -> dict[str, Any]:
@@ -472,6 +477,7 @@ def create_app() -> FastAPI:
 
     @app.post("/execute_query")
     def execute_query(request: ExecuteQueryRequest) -> dict[str, Any]:
+        """Original endpoint - direct pymssql connection using {STATE}_GROUNDTRUTH_SQL_* vars."""
         sql = substitute_placeholders(request.sql, request.params)
         if not sql.lstrip().lower().startswith("select"):
             return JSONResponse(
@@ -508,5 +514,44 @@ def create_app() -> FastAPI:
             "row_count": len(rows),
             "execution_ms": execution_ms,
         }
+
+    @app.post("/execute_query_routed")
+    def execute_query_routed(request: ExecuteQueryRequest) -> dict[str, Any]:
+        """
+        Routed endpoint - uses pluggable SQL executor (direct or MCP based on config).
+
+        Configuration via environment variables:
+        - {STATE}_SQL_EXECUTOR_MODE=direct|mcp (e.g., MO_SQL_EXECUTOR_MODE=mcp)
+        - SQL_EXECUTOR_MODE=direct (global default)
+        - MCP_SERVER_URL, {STATE}_MCP_TENANT_ID for MCP mode
+
+        Response includes executor_metadata with routing info.
+        """
+        sql = substitute_placeholders(request.sql, request.params)
+        if not sql.lstrip().lower().startswith("select"):
+            return JSONResponse(
+                status_code=400, content={"error": "Only SELECT queries are allowed"}
+            )
+        if re.search(r"\b(?:\[?InMemory\]?\.)", sql, re.IGNORECASE):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "InMemory logical queries cannot be executed through SQL Server"
+                },
+            )
+
+        try:
+            executor = get_sql_executor(request.jurisdiction)
+            result = executor.execute(sql, max_rows=500)
+            response: dict[str, Any] = {
+                "columns": result.columns,
+                "rows": result.rows,
+                "row_count": result.row_count,
+                "execution_ms": result.execution_ms,
+                "executor_metadata": result.metadata,
+            }
+            return response
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": str(exc)})
 
     return app
