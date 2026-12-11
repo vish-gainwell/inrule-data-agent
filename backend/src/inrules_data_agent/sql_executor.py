@@ -225,8 +225,19 @@ class MCPSQLExecutor(SQLExecutor):
         self.database = os.environ.get(f"{self.jurisdiction}_MCP_DATABASE", "").strip()
 
     def execute(self, sql: str, max_rows: int = 500) -> SQLResult:
+        import time
+
+        import httpx
+
         start = time.perf_counter()
-        payload: dict[str, Any] = {"sql": sql, "max_rows": max_rows}
+
+        # Build request matching MCP server's SQLRequest model
+        payload: dict[str, Any] = {
+            "sql": sql,
+            "session_id": f"data_agent_{self.jurisdiction}",
+            "execution_mode": "execute",
+            "MAX_ROWS_PER_RESPONSE": max_rows,
+        }
         if self.database:
             payload["database_name"] = self.database
 
@@ -242,21 +253,38 @@ class MCPSQLExecutor(SQLExecutor):
         response.raise_for_status()
         data = response.json()
 
+        # MCP returns SQLResponse: {result: [{col: val, ...}, ...], error, metadata, status_code}
+        result_rows = data.get("result", [])
+
+        # Extract columns from first row (if any)
+        columns: list[str] = []
+        rows: list[list[Any]] = []
+        if result_rows:
+            columns = list(result_rows[0].keys())
+            rows = [[row.get(col) for col in columns] for row in result_rows]
+
         execution_ms = int((time.perf_counter() - start) * 1000)
+
+        # Check for errors from MCP
+        if data.get("error"):
+            raise RuntimeError(f"MCP error: {data['error']}")
+
         return SQLResult(
-            columns=data.get("columns", []),
-            rows=data.get("rows", []),
-            row_count=data.get("row_count", len(data.get("rows", []))),
+            columns=columns,
+            rows=rows,
+            row_count=len(rows),
             execution_ms=execution_ms,
             metadata={
                 "executor": "mcp",
                 "jurisdiction": self.jurisdiction,
                 "tenant": self.tenant_id,
-                "mcp_execution_ms": data.get("execution_ms"),
+                "mcp_metadata": data.get("metadata", {}),
             },
         )
 
     def health_check(self) -> dict[str, Any]:
+        import httpx
+
         try:
             response = httpx.get(f"{self.mcp_url}/health", timeout=5)
             mcp_health = (
