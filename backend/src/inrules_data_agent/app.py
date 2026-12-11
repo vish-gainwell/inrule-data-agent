@@ -23,15 +23,8 @@ from .retrieval.querytext_shadow import (
     propose_new_data_query,
     reuse_matching_enabled,
 )
-from .sql_executor import get_sql_executor, get_executor_mode
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
-
-
-def _load_pyodbc():
-    import pyodbc
-
-    return pyodbc
 
 
 class Step(BaseModel):
@@ -49,7 +42,7 @@ class GenerateQueriesRequest(BaseModel):
     acceptance_criteria: str | list[str] | None = None
     steps: list[Step]
     generation_mode: str = "draft"
-    jurisdiction: Literal["IL", "MO"] = "IL"
+    jurisdiction: Literal["IL", "MO", "LA", "BASE"] = "IL"
 
 
 class BulkGenerateQueriesRequest(BaseModel):
@@ -60,6 +53,7 @@ class BulkGenerateQueriesRequest(BaseModel):
 class ExecuteQueryRequest(BaseModel):
     sql: str
     params: dict[str, str] = Field(default_factory=dict)
+    jurisdiction: Literal["IL", "MO", "LA", "BASE"] = "IL"
 
 
 _CRITERION_REF_RE = re.compile(r"(?:acceptance\s+criteria|AC)?\s*(\d+)", re.IGNORECASE)
@@ -172,7 +166,7 @@ def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str
     reuse_corpus_error = None
     if reuse_matching_enabled():
         try:
-            reuse_corpus = load_reuse_corpus()
+            reuse_corpus = load_reuse_corpus(request.jurisdiction)
         except Exception as exc:
             reuse_corpus_error = str(exc)
             print(f"[dataquery_reuse] corpus lookup failed; reuse skipped: {exc}")
@@ -182,6 +176,9 @@ def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str
 
         extras = step.model_extra or {}
         query_task = _query_task_for_step(step)
+        edit_id = re.fullmatch(r"(?:EditRule_)?([0-9]+)", request.edit_id.strip(), re.I)
+        if edit_id and re.search(r"\bthis edit\b", query_task, re.I):
+            query_task += f"\nCurrent edit identifier: {edit_id.group(1)}"
 
         if str(extras.get("data_query_decision", "")).lower() == "inconclusive":
             result = {
@@ -212,8 +209,11 @@ def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str
             )
             continue
 
+        criteria = _acceptance_criteria_for_step(step, request.acceptance_criteria)
+        criteria_text = "\n".join(criteria) if isinstance(criteria, list) else criteria or ""
         input_result = evaluate_input_data_query(
             step, query_task, jurisdiction=request.jurisdiction,
+            supporting_context=f"{request.description or ''}\n{criteria_text}",
         )
         if input_result is not None:
             step_queries.append({
@@ -238,9 +238,7 @@ def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str
         result = generate_query_result_for_step(
             query_task,
             description=request.description,
-            acceptance_criteria=_acceptance_criteria_for_step(
-                step, request.acceptance_criteria
-            ),
+            acceptance_criteria=criteria,
             consumer_contract=extras.get("consumer_contract")
             or extras.get("expression"),
             expected_return_fields=(
@@ -252,33 +250,39 @@ def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str
             jurisdiction=request.jurisdiction,
         )
 
-        assembled = result["queries"]
+        assembled = []
+        reuse_matches = []
+        proposals = []
+        for sql in result["queries"]:
+            if reuse_corpus is not None:
+                reuse_match = find_reuse_match(sql, reuse_corpus, jurisdiction=request.jurisdiction)
+                if reuse_match:
+                    reuse_matches.append(reuse_match.as_dict())
+                    assembled.append(sql)
+                    continue
+            if proposal := propose_new_data_query(sql):
+                proposals.append(proposal.as_dict())
+                assembled.append(sql)
+
         matched = bool(assembled)
         if not matched:
             unmatched_steps.append(step.step_number)
+            if result["queries"]:
+                result = {
+                    **result,
+                    "failure_category": "INVALID_QUERY_CONTRACT",
+                    "failure_reason": "The SQL could not be delivered with valid query bindings.",
+                    "validation_status": None,
+                }
 
-        reuse_matches = []
-        if reuse_corpus is not None:
-            for sql in assembled:
-                reuse_match = find_reuse_match(sql, reuse_corpus)
-                if reuse_match:
-                    reuse_matches.append(reuse_match.as_dict())
         reuse_decision = (
             "REUSE_EXISTING_DATAQUERY" if reuse_matches
             else "REUSE_VALIDATION_UNAVAILABLE" if matched and reuse_corpus_error
             else "PROPOSE_NEW_DATAQUERY" if matched
             else "REQUIRED_QUERY_NOT_GENERATED"
         )
-        proposed_new_data_queries = (
-            [propose_new_data_query(sql).as_dict() for sql in assembled]
-            if reuse_decision in {
-                "PROPOSE_NEW_DATAQUERY",
-                "REUSE_VALIDATION_UNAVAILABLE",
-            }
-            else []
-        )
         selected_contract = reuse_matches[0] if reuse_matches else (
-            proposed_new_data_queries[0] if proposed_new_data_queries else None
+            proposals[0] if proposals else None
         )
         data_query = None
         if selected_contract:
@@ -397,34 +401,50 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def _db_connection_string() -> str:
-    # Use DB_-prefixed keys to avoid shadowing Windows built-in env vars
-    # (USERNAME, HOSTNAME, etc.) which load_dotenv() won't override by default.
-    hostname = os.environ.get("DB_HOSTNAME") or os.environ.get("hostname")
-    port = os.environ.get("DB_PORT") or os.environ.get("port") or "1433"
-    username = os.environ.get("DB_USERNAME") or os.environ.get("db_username")
-    password = os.environ.get("DB_PASSWORD") or os.environ.get("db_password")
+def _resolve_db_vars(jurisdiction: str) -> dict[str, str]:
+    """Resolve DB connection vars from ``{STATE}_GROUNDTRUTH_SQL_*`` env vars."""
+    prefix = f"{jurisdiction.strip().upper()}_GROUNDTRUTH_SQL"
+    hostname = os.environ.get(f"{prefix}_HOST", "").strip()
+    port = os.environ.get(f"{prefix}_PORT", "").strip() or "1433"
+    username = os.environ.get(f"{prefix}_USERNAME", "").strip()
+    password = os.environ.get(f"{prefix}_PASSWORD", "")
+    database = os.environ.get(f"{prefix}_DATABASE", "").strip()
     trust = os.environ.get("DB_TRUST_SERVER_CERTIFICATE", "yes")
 
     missing = [
         name
         for name, value in {
-            "hostname": hostname,
-            "username": username,
-            "password": password,
+            f"{prefix}_HOST": hostname,
+            f"{prefix}_USERNAME": username,
+            f"{prefix}_PASSWORD": password,
+            f"{prefix}_DATABASE": database,
         }.items()
         if not value
     ]
     if missing:
         raise RuntimeError(f"Missing database environment variables: {', '.join(missing)}")
 
-    return (
-        "DRIVER={ODBC Driver 18 for SQL Server};"
-        f"SERVER={hostname},{port};"
-        "DATABASE=master;"
-        f"UID={username};"
-        f"PWD={password};"
-        f"TrustServerCertificate={trust};"
+    return {
+        "hostname": hostname,
+        "port": port,
+        "username": username,
+        "password": password,
+        "database": database,
+        "trust": trust,
+    }
+
+
+def _db_connect(jurisdiction: str, *, timeout: int = 15):
+    import pymssql
+
+    v = _resolve_db_vars(jurisdiction)
+    return pymssql.connect(
+        server=v["hostname"],
+        port=int(v["port"]),
+        user=v["username"],
+        password=v["password"],
+        database=v["database"],
+        login_timeout=timeout,
     )
 
 
@@ -440,11 +460,7 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        return {
-            "status": "ok",
-            "data_agent_runtime": _data_agent_runtime(),
-            "sql_executor_mode": get_executor_mode(),
-        }
+        return {"status": "ok", "data_agent_runtime": _data_agent_runtime()}
 
     @app.post("/generate_queries")
     def generate_queries(request: GenerateQueriesRequest) -> dict[str, Any]:
@@ -469,20 +485,29 @@ def create_app() -> FastAPI:
                 },
             )
 
+        start = time.perf_counter()
         try:
-            executor = get_sql_executor()
-            result = executor.execute(sql, max_rows=500)
-            response: dict[str, Any] = {
-                "columns": result.columns,
-                "rows": result.rows,
-                "row_count": result.row_count,
-                "execution_ms": result.execution_ms,
-            }
-            if result.metadata:
-                response["executor_metadata"] = result.metadata
-            return response
+            conn = _db_connect(request.jurisdiction, timeout=30)
+            try:
+                cursor = conn.cursor()
+                cursor.execute(sql)
+                columns = [col[0] for col in cursor.description or []]
+                rows = [
+                    [_json_safe(value) for value in row]
+                    for row in cursor.fetchmany(500)
+                ]
+            finally:
+                conn.close()
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": str(exc)})
+
+        execution_ms = int((time.perf_counter() - start) * 1000)
+        return {
+            "columns": columns,
+            "rows": rows,
+            "row_count": len(rows),
+            "execution_ms": execution_ms,
+        }
 
     return app
 
