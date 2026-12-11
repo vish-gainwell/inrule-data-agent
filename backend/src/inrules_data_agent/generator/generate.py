@@ -24,6 +24,19 @@ from ..semantic_query_hints import (
     log_semantic_hint_decision,
     select_semantic_hint,
 )
+from ..sql_grounding import (
+    has_service_date_window,
+    is_indexed_payer_reject_step,
+    is_ingredient_identifier_runtime,
+    is_prescriber_npi_runtime,
+    is_prescriber_npi_step,
+    is_transaction_type_step,
+    lookup_grounding_issue,
+    override_list_conflict,
+    uses_current_ingredient,
+    required_lookup_source_groups,
+    requested_output_fields,
+)
 
 load_dotenv(Path(__file__).resolve().parents[3] / ".env")
 
@@ -128,7 +141,11 @@ Rules:
    - {incoming_hic3} means {{ClaimRequest.DrugRequested.HIC3.Code}}.
    - Current/selected compound ingredient NDC and Compound Product ID used as an NDC
      key mean {{IngredientNdc}}. Do not replace them with the transaction-level
-     {{ClaimTransaction.Ndc}}.
+     {{ClaimTransaction.Ndc}}. For alternate identifiers on the same indexed drug,
+     use {{ClaimRequest.DrugsRequested:$.GCNSeqNo.Code}} and
+     {{ClaimRequest.DrugsRequested:$.HIC3.Code}}, or an explicitly routed ingredient
+     input such as {{CompoundNdcGcnSeqNo}}. Do not use singular DrugRequested
+     claim-level paths for an ingredient. Return null when no scoped input is available.
    - {member_id}, {participant_id}, and resolved member id mean {{MemberId}}.
    - A submitted cardholder ID used to resolve a physical memid through enrollkeys,
      carriermemidhistory, or member.secondaryid means {{CardholderId}}. Do not label
@@ -266,6 +283,12 @@ Rules:
     Type = 'GCNSEQNO' (no underscore), with Value matched to the current GCN sequence number;
     do not derive the stored literal from a display label or physical column spelling. Apply
     member scope and the inclusive DateOfService EffDate/TermDate window to the same row.
+      For a member bypass entry for the current edit, use HRX.dbo.MemberExclusion with
+    Type = 'Bypass', Value equal to the current edit identifier when provided, and the
+    current MemberId and DateOfService. A rule-description table label does not override
+    the actual source in the DDL. If an attribute lookup requires a configured value,
+    retrieve it from its configuration source or bind the supplied runtime value. Apply
+    required effective-date windows to the attribute and to each configuration row matched.
       Reusable contract-term drug-match shape: InMemory.dbo.CONTRACT_TERM is the prefiltered
     ClaimRequest.ContractTerms result loaded by hrxHPA_GetContractTermValuesNDC2 for the
     resolved contract, submitted NDC range, and DOS. That loader encapsulates both direct
@@ -563,6 +586,11 @@ def generate_query_result_for_step(
             }
         )
 
+    criteria_parts = [acceptance_criteria] if isinstance(acceptance_criteria, str) else acceptance_criteria or []
+    context = "\n".join([description or "", *criteria_parts])
+    if issue := override_list_conflict(business_meaning, context):
+        return result([], "AMBIGUOUS_CONFIGURATION", issue)
+
     try:
         ddl_texts = select_ddls(
             business_meaning,
@@ -653,19 +681,18 @@ def generate_query_result_for_step(
                 print("[generate_queries_for_step] no supported grounded SELECT query")
                 if draft_mode and attempt < max_attempts - 1:
                     repair_feedback = (
-                        "The upstream agent requires a DataQuery, so do not return null. Build the "
-                        "best safe SELECT from the authoritative business meaning. Include the "
-                        "maximum available grounded DDL facts, even for a partial mapping, and "
-                        "supplement them with descriptive runtime placeholders. Return a tableless "
-                        "SELECT only when no DDL table maps to any part of the business meaning. "
-                        "Use description and acceptance criteria only as context; "
-                        "do not use irAuthor contracts or invent database objects."
+                        "Try again from the authoritative business meaning and the provided DDL. "
+                        "Use the actual source for a database lookup, with runtime placeholders "
+                        "for its inputs. Use description and acceptance criteria only as context; "
+                        "do not use irAuthor contracts or invent database objects. "
+                        "Return null if the required source is unavailable."
                     )
                     continue
                 return result(
                     [],
                     "NO_SUPPORTED_GROUNDED_QUERY",
-                    "The task could not be mapped to a safe, grounded SELECT query after all generation attempts.",
+                    last_failure_reason if last_failure_category == "NO_SUPPORTED_GROUNDED_QUERY"
+                    else "The task could not be mapped to a safe, grounded SELECT query after all generation attempts.",
                 )
 
             candidate_fingerprint = re.sub(r"\s+", " ", sql).strip().casefold()
@@ -684,6 +711,26 @@ def generate_query_result_for_step(
                 )
                 return result([], last_failure_category, last_failure_reason)
             seen_candidates.add(candidate_fingerprint)
+
+            grounding_issue = lookup_grounding_issue(
+                sql,
+                business_meaning,
+                requested_output_fields(expected_return_fields, consumer_contract),
+                supporting_context=context,
+            )
+            if grounding_issue:
+                last_failure_category = "NO_SUPPORTED_GROUNDED_QUERY"
+                last_failure_reason = grounding_issue
+                record_attempt(
+                    attempt,
+                    source,
+                    "rejected",
+                    last_failure_category,
+                    last_failure_reason,
+                    sql,
+                )
+                repair_feedback = _build_lookup_grounding_feedback(grounding_issue, ddl_context)
+                continue
 
             if not _is_safe_select_sql(sql):
                 reason = "The generated output was not a safe single SELECT statement."
@@ -927,6 +974,15 @@ WHERE d.Type = 'PkgBilling_Bypass'
 FROM InMemory.dbo.CONTRACT_TERM ct
 WHERE RTRIM(ct.ContractId) <> ''"""
 
+    if is_transaction_type_step(business_meaning):
+        return "SELECT {{HRXRequest.TransactionHdr.transactionCd_103_A3}} AS TransactionType"
+
+    if "hrx.dbo.ncpdp_reject_codes" in tables and is_indexed_payer_reject_step(business_meaning):
+        return """SELECT RTRIM(rc.reject_code) AS NcpdpRejectCode
+FROM HRX.dbo.NCPDP_Reject_Codes rc WITH (NOLOCK)
+WHERE rc.reject_code = {{HrxTransaction.ClaimDetail.COBOtherPaymentsSeg.COBOtherPayments:$0.OtherPayerRejectCds:$1.otherPayerRejectCd_472_6E}}
+  AND {{DateOfService}} BETWEEN rc.effdate AND rc.termdate"""
+
     if (
         "hrx.dbo.ncpdp_reject_codes" in tables
         and re.search(r"\bncpdp\b[^.\n]{0,80}\breject[-_ ]?code", meaning)
@@ -960,7 +1016,7 @@ ORDER BY nmd.EffDate DESC, nmd.ChangedDate DESC,
     ):
         ndc_input = (
             "{{IngredientNdc}}"
-            if "compound ingredient" in meaning
+            if uses_current_ingredient(business_meaning)
             else "{{ClaimTransaction.Ndc}}"
         )
         return f"""SELECT TOP (1)
@@ -1153,6 +1209,25 @@ def select_ddls(
     if not ddl_texts:
         ddl_texts = _read_all_in_memory_schema_files()
         ddl_texts.extend(_read_all_schema_files())
+    else:
+        retrieved_tables = {
+            table.rsplit(".", 1)[-1] for table in _extract_ddl_table_names("\n".join(ddl_texts))
+        }
+        needed_tables = {
+            table
+            for alternatives in required_lookup_source_groups(business_meaning)
+            if retrieved_tables.isdisjoint(alternatives)
+            for table in alternatives
+        }
+        if needed_tables:
+            ddl_texts = [
+                *ddl_texts,
+                *(
+                    path.read_text(encoding="utf-8")
+                    for path in sorted(_SCHEMA_DIR.glob("*.sql"))
+                    if path.stem.rsplit(".", 1)[-1].casefold() in needed_tables
+                ),
+            ]
 
     selected_live_tables: list[tuple[str, str, str]] = []
     for keyword, table_ref in _LIVE_TABLE_KEYWORDS:
@@ -1464,14 +1539,14 @@ def _complete_query_request(
     if draft_mode:
         system_prompt += (
             "\n\n20. DRAFT MODE: The upstream agent has authoritatively routed this task for a\n"
-            "    DataQuery. Always return the best safe review-only SELECT candidate. Include\n"
-            "    the maximum available DDL-backed source facts even when they satisfy only part\n"
-            "    of the business meaning, and supplement them with descriptive runtime\n"
-            "    placeholders. Use a tableless SELECT only when no DDL table maps to any part\n"
-            "    of the authoritative business meaning.\n"
+            "    DataQuery. Use the actual DDL-backed source for a database lookup. Bind runtime\n"
+            "    placeholders to its inputs. Use a tableless SELECT only to project a runtime\n"
+            "    input that itself supplies the requested fact. Never substitute a constant,\n"
+            "    unrelated table, or input echo for a lookup. If the required source is\n"
+            "    unavailable, return {\"query_text\": null}.\n"
             "    Use the description and acceptance criteria only as supporting context. Never\n"
             "    use irAuthor DataSet names, record items, fallback SQL, assumptions, or\n"
-            "    configuration to determine the query. In draft mode, do not return null."
+            "    configuration to determine the query."
         )
     messages = [
         {"role": "system", "content": system_prompt},
@@ -1628,6 +1703,17 @@ def _canonical_table_ref(table_ref: str) -> str | None:
     if len(parts) != 3:
         return None
     return ".".join(parts)
+
+
+def _build_lookup_grounding_feedback(issue: str, ddl_context: str) -> str:
+    tables = ", ".join(sorted(_extract_ddl_table_names(ddl_context)))
+    return (
+        f"The previous candidate did not perform the requested lookup. {issue}. "
+        "Return one SELECT that uses the required source and binds relevant runtime inputs. "
+        "A tableless SELECT may only project a runtime input that supplies the requested fact. "
+        "If the DDL has no supported source, return {\"query_text\": null}. "
+        f"Available DDL tables: {tables}."
+    )
 
 
 def _build_structured_response_repair_feedback() -> str:
@@ -2221,10 +2307,11 @@ def _find_atomic_source_guard_artifacts(
     if re.search(r"\bgcn\b", task_without_gcn_sequence, re.I):
         column = r"gcn" if any(item[0] == "GCN SeqNo" for item in identifiers) else r"gcn_?seqno"
         identifiers.insert(2, ("GCN", "", column, r".*gcn.*"))
+    ingredient_scope = uses_current_ingredient(task)
     explicit = (
         len(identifiers) > 1
         and re.search(r"\bdrug\s+override|\bdrugoverrides\b", task, re.I)
-        and re.search(r"\b(?:match(?:ed|es|ing)?|by|using)\b", task, re.I)
+        and (ingredient_scope or re.search(r"\b(?:match(?:ed|es|ing)?|by|using)\b", task, re.I))
     )
     if explicit:
         sources = tables(r"drugoverrides")
@@ -2235,10 +2322,22 @@ def _find_atomic_source_guard_artifacts(
             unqualified = len(tables(r".*")) == 1
 
             def identifier(node: Any) -> str | None:
-                return next((
-                    label for label, _, column, runtime in identifiers
-                    if eq_runtime(node, source, column, runtime, unqualified)
-                ), None)
+                if not ingredient_scope:
+                    return next((
+                        label for label, _, column, runtime in identifiers
+                        if eq_runtime(node, source, column, runtime, unqualified)
+                    ), None)
+                if not isinstance(node, exp.EQ):
+                    return None
+                ingredient_roles = {"NDC": "ndc", "GCN": "gcn", "GCN SeqNo": "gcn", "HICL_SeqNO": "hicl", "HIC3": "hic3"}
+                for label, _, column, _ in identifiers:
+                    for field, value in ((node.left, node.right), (node.right, node.left)):
+                        if not owns(field, source, column, unqualified):
+                            continue
+                        names = _expression_runtime_names(value, runtimes)
+                        if len(names) == 1 and is_ingredient_identifier_runtime(names[0], ingredient_roles[label]):
+                            return label
+                return None
 
             exact = False
             found: set[str] = set()
@@ -2501,6 +2600,7 @@ def _find_required_business_concept_artifacts(
         aliases_by_table.setdefault(table.name.casefold(), set()).add(
             table.alias_or_name.casefold()
         )
+
     predicate_root = statement.args.get("where") if statement is not None else None
 
     def predicate_equalities() -> list[exp.EQ]:
@@ -2514,7 +2614,14 @@ def _find_required_business_concept_artifacts(
         ]
 
     def column_owned_by(column: exp.Column, aliases: set[str]) -> bool:
-        return bool(column.table and column.table.casefold() in aliases)
+        if column.table:
+            return column.table.casefold() in aliases
+        select = column.find_ancestor(exp.Select)
+        if select is None or select.args.get("joins"):
+            return False
+        from_clause = select.args.get("from_")
+        table = from_clause.this if from_clause is not None else None
+        return isinstance(table, exp.Table) and table.alias_or_name.casefold() in aliases
 
     def runtime_equals_column(
         equality: exp.EQ,
@@ -2582,42 +2689,13 @@ def _find_required_business_concept_artifacts(
     def has_dos_window(
         aliases: set[str], start_names: set[str], end_names: set[str]
     ) -> bool:
-        if not isinstance(predicate_root, Expression):
-            return False
-        dos_pattern = r"(?:dateofservice|\bdos\b)"
-        for between in predicate_root.find_all(exp.Between):
-            if (
-                is_required_predicate(between)
-                and expression_has_runtime(cast(Expression, between.this), dos_pattern)
-                and expression_has_owned_column(
-                    cast(Expression, between.args["low"]), aliases, start_names
-                )
-                and expression_has_owned_column(
-                    cast(Expression, between.args["high"]), aliases, end_names
-                )
-            ):
-                return True
-        start_bound = end_bound = False
-        for comparison in predicate_root.find_all(exp.LTE, exp.GTE):
-            if not is_required_predicate(comparison):
-                continue
-            left = cast(Expression, comparison.left)
-            right = cast(Expression, comparison.right)
-            if isinstance(comparison, exp.LTE):
-                start_bound |= expression_has_owned_column(
-                    left, aliases, start_names
-                ) and expression_has_runtime(right, dos_pattern)
-                end_bound |= expression_has_runtime(
-                    left, dos_pattern
-                ) and expression_has_owned_column(right, aliases, end_names)
-            else:
-                start_bound |= expression_has_runtime(
-                    left, dos_pattern
-                ) and expression_has_owned_column(right, aliases, start_names)
-                end_bound |= expression_has_owned_column(
-                    left, aliases, end_names
-                ) and expression_has_runtime(right, dos_pattern)
-        return start_bound and end_bound
+        matching_tables = [
+            table for table in tables if table.alias_or_name.casefold() in aliases
+        ]
+        return bool(matching_tables) and all(
+            has_service_date_window(table, runtime_by_sentinel, start_names, end_names)
+            for table in matching_tables
+        )
 
     member_attribute_task = bool(
         re.search(r"\bmember\s*attribute\b|\bmemberattribute\b", business_meaning, re.IGNORECASE)
@@ -2863,15 +2941,7 @@ def _find_required_business_concept_artifacts(
                     f"NDCParameters alias {alias} is missing its DateOfService EFFDATE/ENDDATE window"
                 )
 
-    consumer_fields = re.findall(
-        r"FieldName\s*:\s*[\\\"]+([A-Za-z][A-Za-z0-9]*)",
-        consumer_contract or "",
-        re.IGNORECASE,
-    )
-    required_return_fields: list[str] = []
-    for field in [*(expected_return_fields or []), *consumer_fields]:
-        if field not in required_return_fields:
-            required_return_fields.append(field)
+    required_return_fields = requested_output_fields(expected_return_fields, consumer_contract)
     if isinstance(statement, exp.Select) and required_return_fields:
         projected_fields = {
             str(projection.alias_or_name).casefold()
@@ -3359,14 +3429,18 @@ def _find_required_business_concept_artifacts(
         if compound_max_day_dose_source and label == "quantity":
             continue
         search_sql = where_sql if label == "provider scope" else normalized_sql
+        has_concept = bool(re.search(sql_pattern, search_sql, re.IGNORECASE))
+        if label == "provider scope" and is_prescriber_npi_step(business_meaning):
+            has_concept = any(
+                is_prescriber_npi_runtime(name)
+                for name in re.findall(r"\{\{([^}]+)\}\}", where_sql)
+            )
         consumer_owns_concept = bool(
             consumer_contract
             and label in {"quantity", "days supply"}
             and re.search(sql_pattern, consumer_contract, re.IGNORECASE)
         )
-        if not consumer_owns_concept and not re.search(
-            sql_pattern, search_sql, re.IGNORECASE
-        ):
+        if not consumer_owns_concept and not has_concept:
             artifacts.append(f"required business concept '{label}' is absent from the SQL")
     if re.search(r"\bndc\s*maint(?:enance)?\s*details\b|\bndcmaintdetails\b", business_meaning, re.IGNORECASE) and not re.search(
         r"\bndcmaintdetails\b", normalized_sql, re.IGNORECASE
@@ -3870,7 +3944,10 @@ def _find_required_business_concept_artifacts(
             rf"{start_bound}\s*<=\s*{runtime_date}\s+AND\s+"
             rf"{end_bound}\s*>=\s*{runtime_date})"
         )
-        if not re.search(effective_window, effective_sql, re.IGNORECASE):
+        parameter_aliases = aliases_by_table.get("ndcparameters", set())
+        if not has_dos_window(parameter_aliases, {"effdate"}, {"enddate"}) and not re.search(
+            effective_window, effective_sql, re.IGNORECASE
+        ):
             artifacts.append(
                 "date-sensitive NDCParameters lookup is missing its EFFDATE/ENDDATE evaluation window"
             )
@@ -3932,11 +4009,13 @@ def _find_required_business_concept_artifacts(
             artifacts.append(
                 "NCPDP reject master lookup does not return reject_code values"
             )
-        if not re.search(
-            r"\b(?:[a-z_][a-z0-9_]*\.)?reject_code\s+in\s*"
-            r"\(\s*\[\[[^]]*submitted[^]]*reject[^]]*codes?[^]]*\]\]\s*\)",
-            normalized_sql,
-        ):
+        reject_scope = (
+            r"\breject_code\s*=\s*'?\{\{[^}]*cobotherpayments:\$0\.otherpayerrejectcds:\$1"
+            r"\.otherpayerrejectcd_472_6e\}\}"
+            if is_indexed_payer_reject_step(business_meaning)
+            else r"\breject_code\s+in\s*\(\s*\[\[[^]]*submitted[^]]*reject[^]]*codes?[^]]*\]\]\s*\)"
+        )
+        if not re.search(reject_scope, normalized_sql):
             artifacts.append(
                 "NCPDP reject master lookup is not scoped to submitted reject codes"
             )

@@ -37,6 +37,72 @@ def _mock_llm_response(content: dict):
 # --- assess_fit tests ---
 
 
+@pytest.mark.parametrize("sql", [
+    "SELECT CAST(0 AS int) AS MatchCount",
+    "SELECT [",
+    "SELECT 0; SELECT 1",
+])
+def test_evaluate_bypasses_fit_for_constant_only_or_invalid_sql(sql):
+    step = Step(
+        step_number=1,
+        business_meaning="Retrieve an active member bypass entry.",
+        requires_data_query=True,
+        input_data_query={"query_text": sql},
+    )
+    with patch("inrules_data_agent.fit_assessment.assess_fit") as assess:
+        assert evaluate_input_data_query(step, step.business_meaning) is None
+    assess.assert_not_called()
+
+
+def test_evaluate_accepts_bound_projection_for_grounded_rebate_template():
+    template = (
+        "SELECT {{:output}} FROM HRX.dbo.NDC_Rebate_Mstr WITH (NOLOCK) "
+        "WHERE NDCKey = '{{:Ndc}}' AND '{{:DateOfService}}' BETWEEN EffDate AND EndDate"
+    )
+    meaning = "Return the current NDC rebate agreement value."
+    params = {":output": "TOP 1 Rebate", ":Ndc": "{{Ndc}}", ":DateOfService": "{{DateOfService}}"}
+    step = Step(
+        step_number=1,
+        business_meaning=meaning,
+        requires_data_query=True,
+        input_data_query={"query_text": template, "query_params": params},
+    )
+    verdict = {"verdict": "FIT", "reason": "Returns the effective rebate value.", "missing_params": []}
+    with patch("inrules_data_agent.fit_assessment.assess_fit", return_value=verdict) as assessor:
+        result = evaluate_input_data_query(step, meaning)
+    assert result is not None
+    assert result["data_query"]["query_text"] == template
+    assert result["data_query"]["query_params"] == params
+    assert "SELECT TOP 1 Rebate" in assessor.call_args.args[1]
+
+
+def test_evaluate_bypasses_fit_for_unbound_output_template():
+    step = Step(
+        step_number=1,
+        business_meaning="Return the configured age threshold.",
+        requires_data_query=True,
+        input_data_query={
+            "query_text": "SELECT {{:output}} FROM HRX.dbo.NDCParameters WITH (NOLOCK)",
+        },
+    )
+    with patch("inrules_data_agent.fit_assessment.assess_fit") as assess:
+        assert evaluate_input_data_query(step, step.business_meaning) is None
+    assess.assert_not_called()
+
+
+def test_evaluate_preserves_procedure_fit_assessment():
+    sql = "EXECUTE HRX.dbo.CheckApprovedHistory @MemberId = '{{:MemberId}}'"
+    step = Step(
+        step_number=1,
+        business_meaning="Lookup current member history.",
+        requires_data_query=True,
+        input_data_query={"query_text": sql},
+    )
+    with patch("inrules_data_agent.fit_assessment.assess_fit", return_value=None) as assess:
+        assert evaluate_input_data_query(step, step.business_meaning) is None
+    assess.assert_called_once_with(step.business_meaning, sql, "IL")
+
+
 def test_assess_fit_returns_fit_verdict():
     mock_client = MagicMock()
     mock_client.chat.completions.create.return_value = _mock_llm_response(
@@ -360,3 +426,49 @@ def test_evaluate_partial_fit_still_validates():
         result = evaluate_input_data_query(step, "Return the active parameter.")
 
     assert result is None
+
+def test_input_fit_rejects_a_fixed_requested_count_next_to_real_data():
+    step = Step(
+        step_number=1,
+        business_meaning="Count active member bypass entries for the current member.",
+        requires_data_query=True,
+        input_data_query={
+            "query_text": "SELECT {{:output}} FROM HRX.dbo.MemberExclusion AS m",
+            "query_params": {":output": "0 AS MatchCount, m.Memid"},
+        },
+    )
+    with patch("inrules_data_agent.fit_assessment.assess_fit") as assess:
+        assert evaluate_input_data_query(step, step.business_meaning) is None
+    assess.assert_not_called()
+
+def test_input_fit_checks_nonstandard_output_named_by_the_consumer():
+    step = Step(
+        step_number=1,
+        business_meaning="Check for an active member bypass entry.",
+        requires_data_query=True,
+        expected_return_fields=["Response"],
+        input_data_query="SELECT 0 AS Response, Memid FROM HRX.dbo.MemberExclusion",
+    )
+    with patch("inrules_data_agent.fit_assessment.assess_fit") as assess:
+        assert evaluate_input_data_query(step, step.business_meaning) is None
+    assess.assert_not_called()
+
+@pytest.mark.parametrize(("column", "runtime"), [
+    ("PrescriberNpi", "{{ProviderId}}"),
+    ("PrescriberNpi", "{{BillingProvider.NPI}}"),
+    ("ProviderId", "{{PrescriberNpi}}"),
+])
+def test_input_fit_validates_the_bound_prescriber_role(column, runtime):
+    meaning = "The incoming claim prescriber NPI resolves to an internal provider ID."
+    query = "SELECT p.ID FROM InMemory.dbo.PROVIDER p WHERE p.NPI = '{{:" + column + "}}'"
+    step = Step(
+        step_number=1,
+        business_meaning=meaning,
+        requires_data_query=True,
+        input_data_query={"query_text": query, "query_params": {column: runtime}},
+    )
+    with patch("inrules_data_agent.fit_assessment.assess_fit", return_value=None) as assessor:
+        assert evaluate_input_data_query(step, meaning) is None
+    assert assessor.called == (runtime == "{{PrescriberNpi}}")
+    if assessor.called:
+        assert "{{PrescriberNpi}}" in assessor.call_args.args[1]

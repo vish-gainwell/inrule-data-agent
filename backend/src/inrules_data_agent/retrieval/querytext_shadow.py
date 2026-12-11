@@ -11,8 +11,10 @@ from typing import Iterable
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ParseError, TokenError
+from sqlglot.errors import OptimizeError, ParseError, TokenError
 from sqlglot.expressions import Expression
+
+from ..sql_grounding import query_source_tables
 
 _DB_ID_DATABASE = {
     0: "inmemory",
@@ -162,6 +164,11 @@ class ShadowMatch:
 _PLACEHOLDER_RE = re.compile(r"\{\{:?([^{}]+)\}\}")
 _LIST_PLACEHOLDER_RE = re.compile(r"\[\[:?([^\[\]]+)\]\]")
 _COLLECTION_PLACEHOLDER_RE = re.compile(r"\[\[([^\[\]]+)\]\]")
+_CONTRACT_SLOT_RE = re.compile(
+    r"\{\{(?P<scalar>[^{}]+)\}\}|\[\[(?P<collection>[^\[\]]+)\]\]"
+)
+_OUTPUT_SLOT_RE = re.compile(r"\{\{:?output\}\}", re.IGNORECASE)
+_CONTRACT_MARKER_RE = re.compile(r"__INRULE_BINDING_([0-9a-f]+)__", re.IGNORECASE)
 _NOLOCK_RE = re.compile(r"\(\s*nolock\s*\)", re.IGNORECASE)
 
 
@@ -191,7 +198,7 @@ def _sentinelize(sql: str) -> str:
     text = _PLACEHOLDER_RE.sub("__INRULE_RUNTIME__", text)
     # A placeholder is frequently surrounded by quotes in stored QueryText.
     text = text.replace("'__INRULE_RUNTIME__'", "'__INRULE_RUNTIME__'")
-    return text.strip().rstrip("; 0").strip()
+    return text.strip().rstrip(";").strip()
 
 
 def _canonical_table(table: exp.Table, default_database: str | None) -> str:
@@ -199,6 +206,18 @@ def _canonical_table(table: exp.Table, default_database: str | None) -> str:
     schema = (table.db or "dbo").strip("[]").lower()
     name = table.name.strip("[]").lower()
     return ".".join(part for part in (database, schema, name) if part)
+
+
+def _remove_trailing_trim_from_equalities(expression: Expression) -> None:
+    for equality in expression.find_all(exp.EQ):
+        for side in ("this", "expression"):
+            operand = equality.args.get(side)
+            if (
+                isinstance(operand, exp.Trim)
+                and operand.args.get("position") == "TRAILING"
+                and isinstance(operand.this, exp.Column)
+            ):
+                equality.set(side, operand.this.copy())
 
 
 def _normalize_expression(
@@ -210,15 +229,7 @@ def _normalize_expression(
         return ""
     normalized = expression.copy()
     if normalize_equality_rtrim:
-        for equality in normalized.find_all(exp.EQ):
-            for side in ("this", "expression"):
-                operand = equality.args.get(side)
-                if (
-                    isinstance(operand, exp.Trim)
-                    and operand.args.get("position") == "TRAILING"
-                    and isinstance(operand.this, exp.Column)
-                ):
-                    equality.set(side, operand.this.copy())
+        _remove_trailing_trim_from_equalities(normalized)
     for column in normalized.find_all(exp.Column):
         column.set("table", None)
         column.set("db", None)
@@ -245,9 +256,9 @@ def extract_pattern(sql: str, db_id: int | None = None) -> QueryPattern | None:
     default_database = _DB_ID_DATABASE.get(db_id) if db_id is not None else None
     try:
         statement = sqlglot.parse_one(_sentinelize(sql), read="tsql")
-    except (ParseError, TokenError, ValueError):
-        return None
-    if not isinstance(statement, (exp.Select, exp.Union)):
+        if not isinstance(statement, (exp.Select, exp.Union)) or not query_source_tables(statement):
+            return None
+    except (OptimizeError, ParseError, TokenError, ValueError):
         return None
     tables = tuple(
         sorted({_canonical_table(table, default_database) for table in statement.find_all(exp.Table)})
@@ -776,14 +787,110 @@ def _generated_string_literals(sql: str) -> list[str]:
     return [str(literal.this) for literal in statement.find_all(exp.Literal) if literal.is_string and not str(literal.this).startswith("__INRULE_")]
 
 
-def _projection_columns(sql: str) -> list[str]:
+def expand_query_contract(sql: str, query_params: dict[str, object]) -> str | None:
+    """Resolve assigned template slots while retaining the actual runtime fields."""
+    bindings: dict[str, object] = {}
+    for raw_name, value in query_params.items():
+        name = raw_name.strip().lstrip(":").casefold()
+        if name in bindings and bindings[name] != value:
+            return None
+        bindings[name] = value
+    if re.search(r"\{\{:output\}\}", sql, re.IGNORECASE) or (
+        "output" in bindings and _OUTPUT_SLOT_RE.search(sql)
+    ):
+        output = bindings.get("output")
+        if not isinstance(output, str) or not output.strip() or _OUTPUT_SLOT_RE.search(output):
+            return None
+        sql = _OUTPUT_SLOT_RE.sub(lambda _: output, sql)
+
+    def literal(value: object) -> str:
+        if isinstance(value, str):
+            return "'" + value.replace("'", "''") + "'"
+        if isinstance(value, (bool, int, float)):
+            return str(int(value)) if isinstance(value, bool) else str(value)
+        raise ValueError("Unsupported query parameter value")
+
+    def replace(match: re.Match[str]) -> str:
+        raw_name = (match.group("scalar") or match.group("collection")).strip()
+        name = raw_name.lstrip(":").casefold()
+        if name not in bindings:
+            if raw_name.startswith(":"):
+                raise ValueError("Unbound query parameter")
+            return match.group()
+        value = bindings[name]
+        if match.group("collection"):
+            if isinstance(value, str):
+                if runtime := _PLACEHOLDER_RE.fullmatch(value):
+                    return f"[[{runtime[1]}]]"
+                if _COLLECTION_PLACEHOLDER_RE.fullmatch(value):
+                    return value
+            if not isinstance(value, list) or not value:
+                raise ValueError("An assigned list requires values")
+            return ", ".join(literal(item) for item in value)
+        if isinstance(value, str) and _PLACEHOLDER_RE.fullmatch(value):
+            return value
+        rendered = literal(value)
+        quoted = sql[match.start() - 1:match.start()] == "'" and sql[match.end():match.end() + 1] == "'"
+        return rendered[1:-1] if quoted and isinstance(value, str) else rendered
+
     try:
-        statement = sqlglot.parse_one(_sentinelize(sql), read="tsql")
+        expanded = _CONTRACT_SLOT_RE.sub(replace, sql)
+    except ValueError:
+        return None
+    # InRule logical queries permit date delimiters around runtime parameters.
+    expanded = re.sub(r"#(\{\{[^{}]+\}\})#", r"'\1'", expanded)
+    return None if "__INRULE_" in expanded.upper() else expanded
+
+
+def _parse_contract(sql: str, *, reuse: bool = False) -> exp.Query | None:
+    """Parse QueryText without merging distinct claim inputs into one marker."""
+    def mark(match: re.Match[str]) -> str:
+        binding = "__INRULE_BINDING_" + match.group().encode("utf-8").hex() + "__"
+        return f"'{binding}'" if match.group("collection") else binding
+
+    if reuse:
+        # Stored templates often quote runtime slots that generated SQL leaves bare.
+        sql = re.sub(r"'(\{\{[^{}]+\}\})'", r"\1", sql)
+    sql = _CONTRACT_SLOT_RE.sub(mark, sql)
+    sql = re.sub(r"(?<!WITH )\(\s*NOLOCK\s*\)", "WITH (NOLOCK)", sql, flags=re.IGNORECASE)
+    try:
+        statements = [item for item in sqlglot.parse(sql, read="tsql") if item is not None]
     except (ParseError, TokenError, ValueError):
-        return []
-    if not isinstance(statement, exp.Select):
-        return []
-    return [expression.alias_or_name or expression.sql(dialect="tsql") for expression in statement.expressions]
+        return None
+    return statements[0] if len(statements) == 1 and isinstance(statements[0], exp.Query) else None
+
+
+def _projection_name(expression: Expression) -> str:
+    if expression.alias:
+        return expression.alias
+    if isinstance(expression, exp.Column) and not expression.is_star:
+        if not _CONTRACT_MARKER_RE.search(expression.name):
+            return expression.name
+    return ""
+
+
+def _name_unnamed_projections(statement: exp.Query) -> None:
+    used = {identifier.name.casefold() for identifier in statement.find_all(exp.Identifier)}
+    for expression in statement.selects:
+        if _projection_name(expression):
+            continue
+        base = "MatchCount" if isinstance(expression.unnest(), exp.Count) else "Value"
+        name = _unique_parameter_name(base, used)
+        expression.replace(exp.alias_(expression.copy(), name))
+
+
+def _render_contract(statement: exp.Query) -> str:
+    """Restore the original runtime field names after rendering parser markers."""
+    sql = statement.sql(dialect="tsql")
+    marker_pattern = r"'__INRULE_BINDING_([0-9a-f]+)__'|__INRULE_BINDING_([0-9a-f]+)__"
+
+    def restore(match: re.Match[str]) -> str:
+        token = bytes.fromhex(match[1] or match[2]).decode("utf-8")
+        if match[1] and token.startswith("{{"):
+            return f"'{token}'"
+        return token
+
+    return re.sub(marker_pattern, restore, sql, flags=re.IGNORECASE)
 
 
 def _unique_parameter_name(base: str, used: set[str]) -> str:
@@ -843,33 +950,52 @@ def _literal_parameter_name(column: str, sql: str, used: set[str]) -> str:
     return _unique_parameter_name(base, used)
 
 
-def _projection_parameter(sql: str) -> str | None:
-    try:
-        statement = sqlglot.parse_one(_sentinelize(sql), read="tsql")
-    except (ParseError, TokenError, ValueError):
-        return None
-    if not isinstance(statement, exp.Select) or not statement.expressions:
-        return None
-    return ", ".join(
-        expression.unalias().sql(dialect="tsql")
-        for expression in statement.expressions
-    )
+def _projection_parameter(statement: exp.Select) -> str:
+    return ", ".join(expression.unalias().sql(dialect="tsql") for expression in statement.expressions)
 
 
-def propose_new_data_query(generated_sql: str) -> ProposedDataQuery:
+def _without_projection_aliases(statement: exp.Query) -> exp.Query:
+    statement = statement.copy()
+    if isinstance(statement, exp.Select):
+        statement.set("expressions", [item.unalias().copy() for item in statement.expressions])
+    return statement
+
+
+def propose_new_data_query(generated_sql: str) -> ProposedDataQuery | None:
     """Create a reusable generic QueryText plus its DataPackage parameter set."""
     params: dict[str, object] = {}
     names_by_runtime: dict[str, str] = {}
     used_names: set[str] = set()
     query_text = generated_sql
 
-    projection = _projection_parameter(generated_sql)
+    original = expand_query_contract(generated_sql, {})
+    statement = _parse_contract(original) if original is not None else None
+    if statement is None or any(item.is_star for item in statement.selects):
+        return None
+    needs_output_names = any(not _projection_name(item) for item in statement.selects)
+    if needs_output_names:
+        _name_unnamed_projections(statement)
+        generated_sql = query_text = _render_contract(statement)
+        if _parse_contract(generated_sql) != statement:
+            return None
+    return_vals = [_projection_name(item) for item in statement.selects]
+    if not all(return_vals):
+        return None
+    use_output_slot = (
+        not needs_output_names
+        and isinstance(statement, exp.Select)
+        and not any(statement.args.get(key) for key in ("limit", "distinct", "order", "with_"))
+        and all(
+            item.find(exp.Query) is None and "__INRULE_" not in item.sql()
+            for item in statement.expressions
+        )
+    )
     projection_match = re.match(
         r"(?is)^(?P<prefix>\s*SELECT\s+)(?P<projection>.*?)(?P<from>\s+FROM\s+)",
         query_text,
     )
-    if projection and projection_match:
-        params[":output"] = projection
+    if use_output_slot and projection_match:
+        params[":output"] = _projection_parameter(statement)
         used_names.add("output")
         query_text = (
             projection_match.group("prefix")
@@ -877,7 +1003,7 @@ def propose_new_data_query(generated_sql: str) -> ProposedDataQuery:
             + projection_match.group("from")
             + query_text[projection_match.end():]
         )
-    elif projection:
+    elif isinstance(statement, exp.Select) and not statement.args.get("from_"):
         projection_literal_re = re.compile(
             r"(?P<prefix>N?)'(?P<value>(?:''|[^'])*)'"
             r"(?P<spacing>\s+AS\s+)(?P<alias>\[[^]]+\]|[A-Za-z_]\w*)",
@@ -972,7 +1098,47 @@ def propose_new_data_query(generated_sql: str) -> ProposedDataQuery:
         return f"{{{{:{name}}}}}"
 
     query_text = _PLACEHOLDER_RE.sub(replace_runtime, query_text)
-    return ProposedDataQuery(query_text, params, _projection_columns(generated_sql))
+    expanded = expand_query_contract(query_text, params)
+    delivered = _parse_contract(expanded) if expanded is not None else None
+    expected = _without_projection_aliases(statement) if ":output" in params else statement
+    if delivered != expected:
+        # Keep the original query if a generic template cannot reconstruct it exactly.
+        return ProposedDataQuery(generated_sql, {}, return_vals)
+    return ProposedDataQuery(query_text, params, return_vals)
+
+
+def _canonical_reuse_query(
+    sql: str, db_id: int | None = None, *, preserve_identifier_case: bool = False
+) -> exp.Select | None:
+    statement = _parse_contract(sql, reuse=True)
+    if not isinstance(statement, exp.Select):
+        return None
+    tables = list(statement.find_all(exp.Table))
+    if len(tables) != 1 or sum(1 for _ in statement.find_all(exp.Query)) != 1:
+        return None
+
+    table = tables[0]
+    aliases = {item.alias.casefold() for item in statement.expressions if item.alias}
+    order = statement.args.get("order")
+    if order and any(column.name.casefold() in aliases for column in order.find_all(exp.Column)):
+        return None
+    for column in statement.find_all(exp.Column):
+        if column.table and column.table.casefold() != table.alias_or_name.casefold():
+            return None
+        for field in ("table", "db", "catalog"):
+            column.set(field, None)
+    default_database = _DB_ID_DATABASE.get(db_id) if db_id is not None else None
+    canonical_table = exp.to_table(_canonical_table(table, default_database))
+    for field in ("this", "db", "catalog"):
+        table.set(field, canonical_table.args.get(field))
+    table.set("alias", None)
+    if where := statement.args.get("where"):
+        _remove_trailing_trim_from_equalities(where)
+    if not preserve_identifier_case:
+        for identifier in statement.find_all(exp.Identifier):
+            identifier.set("this", identifier.name.lower())
+            identifier.set("quoted", False)
+    return _without_projection_aliases(statement)
 
 
 def find_reuse_match(
@@ -989,6 +1155,15 @@ def find_reuse_match(
     target = extract_pattern(generated_sql)
     if target is None:
         return None
+    canonical_target = _canonical_reuse_query(generated_sql)
+    if canonical_target is None:
+        return None
+    original = _parse_contract(generated_sql)
+    return_vals = [_projection_name(item) for item in original.selects] if original is not None else []
+    if not return_vals or not all(return_vals):
+        # A new query can assign names to otherwise unnamed projections.
+        return None
+    delivery_target = _canonical_reuse_query(generated_sql, preserve_identifier_case=True)
     entries = load_reuse_corpus(jurisdiction) if corpus is None else corpus
     for query, examples in entries.values():
         candidate = extract_pattern(query.query_text, query.db_id)
@@ -1011,21 +1186,22 @@ def find_reuse_match(
             if not names or len(names) != len(values):
                 continue
             params = dict(zip(names, values, strict=True))
-            template_with_values = query.query_text
-            for name, value in params.items():
-                template_with_values = re.sub(
-                    r"\{\{:?" + re.escape(name) + r"\}\}", value, template_with_values, flags=re.IGNORECASE
-                )
-            value_pattern = extract_pattern(template_with_values, query.db_id)
-            if value_pattern is None or value_pattern.predicates != target.predicates:
+        if delivery_target is not None and _OUTPUT_SLOT_RE.search(query.query_text):
+            # The stored single-table query may use a different table alias.
+            projection = _projection_parameter(delivery_target)
+            if "__INRULE_" in projection.upper():
                 continue
+            params[":output"] = projection
+        expanded = expand_query_contract(query.query_text, params)
+        if expanded is None or _canonical_reuse_query(expanded, query.db_id) != canonical_target:
+            continue
         return ReuseMatch(
             query.data_query_id,
             query.name,
             query.db_id,
             query.query_text,
             params,
-            _projection_columns(generated_sql),
+            return_vals,
             examples,
         )
     return None

@@ -176,6 +176,9 @@ def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str
 
         extras = step.model_extra or {}
         query_task = _query_task_for_step(step)
+        edit_id = re.fullmatch(r"(?:EditRule_)?([0-9]+)", request.edit_id.strip(), re.I)
+        if edit_id and re.search(r"\bthis edit\b", query_task, re.I):
+            query_task += f"\nCurrent edit identifier: {edit_id.group(1)}"
 
         if str(extras.get("data_query_decision", "")).lower() == "inconclusive":
             result = {
@@ -206,8 +209,11 @@ def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str
             )
             continue
 
+        criteria = _acceptance_criteria_for_step(step, request.acceptance_criteria)
+        criteria_text = "\n".join(criteria) if isinstance(criteria, list) else criteria or ""
         input_result = evaluate_input_data_query(
             step, query_task, jurisdiction=request.jurisdiction,
+            supporting_context=f"{request.description or ''}\n{criteria_text}",
         )
         if input_result is not None:
             step_queries.append({
@@ -232,9 +238,7 @@ def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str
         result = generate_query_result_for_step(
             query_task,
             description=request.description,
-            acceptance_criteria=_acceptance_criteria_for_step(
-                step, request.acceptance_criteria
-            ),
+            acceptance_criteria=criteria,
             consumer_contract=extras.get("consumer_contract")
             or extras.get("expression"),
             expected_return_fields=(
@@ -246,33 +250,39 @@ def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str
             jurisdiction=request.jurisdiction,
         )
 
-        assembled = result["queries"]
-        matched = bool(assembled)
-        if not matched:
-            unmatched_steps.append(step.step_number)
-
+        assembled = []
         reuse_matches = []
-        if reuse_corpus is not None:
-            for sql in assembled:
+        proposals = []
+        for sql in result["queries"]:
+            if reuse_corpus is not None:
                 reuse_match = find_reuse_match(sql, reuse_corpus, jurisdiction=request.jurisdiction)
                 if reuse_match:
                     reuse_matches.append(reuse_match.as_dict())
+                    assembled.append(sql)
+                    continue
+            if proposal := propose_new_data_query(sql):
+                proposals.append(proposal.as_dict())
+                assembled.append(sql)
+
+        matched = bool(assembled)
+        if not matched:
+            unmatched_steps.append(step.step_number)
+            if result["queries"]:
+                result = {
+                    **result,
+                    "failure_category": "INVALID_QUERY_CONTRACT",
+                    "failure_reason": "The SQL could not be delivered with valid query bindings.",
+                    "validation_status": None,
+                }
+
         reuse_decision = (
             "REUSE_EXISTING_DATAQUERY" if reuse_matches
             else "REUSE_VALIDATION_UNAVAILABLE" if matched and reuse_corpus_error
             else "PROPOSE_NEW_DATAQUERY" if matched
             else "REQUIRED_QUERY_NOT_GENERATED"
         )
-        proposed_new_data_queries = (
-            [propose_new_data_query(sql).as_dict() for sql in assembled]
-            if reuse_decision in {
-                "PROPOSE_NEW_DATAQUERY",
-                "REUSE_VALIDATION_UNAVAILABLE",
-            }
-            else []
-        )
         selected_contract = reuse_matches[0] if reuse_matches else (
-            proposed_new_data_queries[0] if proposed_new_data_queries else None
+            proposals[0] if proposals else None
         )
         data_query = None
         if selected_contract:
