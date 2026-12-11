@@ -41,9 +41,15 @@ Example - Route only Missouri through MCP, keep others direct:
 from __future__ import annotations
 
 import os
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Literal
+
+import httpx
+import pymssql
 
 # Supported jurisdictions
 JURISDICTIONS = Literal["IL", "MO", "LA", "BASE"]
@@ -142,8 +148,6 @@ class DirectSQLExecutor(SQLExecutor):
 
     def _connect(self, timeout: int = 30):
         """Create a pymssql connection."""
-        import pymssql
-
         v = self._resolve_connection_params()
         return pymssql.connect(
             server=v["hostname"],
@@ -155,10 +159,6 @@ class DirectSQLExecutor(SQLExecutor):
         )
 
     def execute(self, sql: str, max_rows: int = 500) -> SQLResult:
-        import time
-        from datetime import date, datetime
-        from decimal import Decimal
-
         def _json_safe(value: Any) -> Any:
             if isinstance(value, (datetime, date)):
                 return value.isoformat()
@@ -225,10 +225,6 @@ class MCPSQLExecutor(SQLExecutor):
         self.database = os.environ.get(f"{self.jurisdiction}_MCP_DATABASE", "").strip()
 
     def execute(self, sql: str, max_rows: int = 500) -> SQLResult:
-        import time
-
-        import httpx
-
         start = time.perf_counter()
         payload: dict[str, Any] = {"sql": sql, "max_rows": max_rows}
         if self.database:
@@ -261,8 +257,6 @@ class MCPSQLExecutor(SQLExecutor):
         )
 
     def health_check(self) -> dict[str, Any]:
-        import httpx
-
         try:
             response = httpx.get(f"{self.mcp_url}/health", timeout=5)
             mcp_health = (
