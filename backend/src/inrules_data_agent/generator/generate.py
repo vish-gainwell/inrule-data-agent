@@ -1293,15 +1293,18 @@ def _read_live_schema_table(database: str, schema: str, table: str, jurisdiction
 
 
 def _format_column_type(data_type, char_max, precision, scale) -> str:
+    from ..sql_executor import parse_sql_integer
+
     normalized = str(data_type)
     lowered = normalized.lower()
     if lowered in {"char", "varchar", "nchar", "nvarchar", "binary", "varbinary"}:
+        char_max = parse_sql_integer(char_max) if char_max is not None else None
         length = "max" if char_max == -1 else str(char_max)
         return f"{normalized}({length})"
     if lowered in {"decimal", "numeric"} and precision is not None and scale is not None:
-        return f"{normalized}({precision},{scale})"
+        return f"{normalized}({parse_sql_integer(precision)},{parse_sql_integer(scale)})"
     if lowered in {"datetime2", "datetimeoffset", "time"} and scale is not None:
-        return f"{normalized}({scale})"
+        return f"{normalized}({parse_sql_integer(scale)})"
     return normalized
 
 

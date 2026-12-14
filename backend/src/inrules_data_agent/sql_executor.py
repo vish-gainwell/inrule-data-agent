@@ -45,7 +45,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 import httpx
@@ -72,6 +72,20 @@ class SQLResult:
     row_count: int
     execution_ms: int | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def parse_sql_integer(value: object) -> int:
+    """Parse a known integer field from direct SQL or MCP without rounding."""
+    if type(value) is int:
+        return value
+    # MCP can serialize a nullable SQL integer as text such as "1003400.0".
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError(f"Expected an integer from SQL, got {value!r}") from exc
+    if not number.is_finite() or number != number.to_integral_value():
+        raise ValueError(f"Expected an integer from SQL, got {value!r}")
+    return int(number)
 
 
 class SQLExecutor(ABC):

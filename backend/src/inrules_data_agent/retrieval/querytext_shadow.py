@@ -14,6 +14,7 @@ from sqlglot import exp
 from sqlglot.errors import OptimizeError, ParseError, TokenError
 from sqlglot.expressions import Expression
 
+from ..sql_executor import parse_sql_integer
 from ..sql_grounding import query_source_tables
 
 _DB_ID_DATABASE = {
@@ -373,6 +374,17 @@ def _load_catalog_querytext_rows(path: Path) -> tuple[StoredQueryText, ...]:
     return tuple(query for query, _ in corpus.values())
 
 
+def _claimengine_bool(value: object) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        flag = value.strip().lower()
+        if flag in ("true", "false"):
+            return flag == "true"
+        return bool(parse_sql_integer(flag))
+    return bool(value)
+
+
 def _load_querytext_rows_from_claimengine(jurisdiction: str) -> tuple[StoredQueryText, ...]:
     from ..sql_executor import get_sql_executor
 
@@ -386,7 +398,7 @@ def _load_querytext_rows_from_claimengine(jurisdiction: str) -> tuple[StoredQuer
         max_rows=10000,
     )
     return tuple(
-        StoredQueryText(int(row[0]), str(row[1]), int(row[2]), str(row[3]))
+        StoredQueryText(parse_sql_integer(row[0]), str(row[1]), parse_sql_integer(row[2]), str(row[3]))
         for row in result.rows
     )
 
@@ -433,18 +445,18 @@ def _load_reuse_corpus_from_claimengine(jurisdiction: str) -> dict[int, tuple[St
         rows = result.rows
     corpus: dict[int, tuple[StoredQueryText, list[DataQueryAssignmentExample]]] = {}
     for row in rows:
-        query = StoredQueryText(int(row[0]), str(row[1]), int(row[2]), str(row[3]))
+        query = StoredQueryText(parse_sql_integer(row[0]), str(row[1]), parse_sql_integer(row[2]), str(row[3]))
         if query.data_query_id not in corpus:
             corpus[query.data_query_id] = (query, [])
         if row[4] is not None:
             corpus[query.data_query_id][1].append(
                 DataQueryAssignmentExample(
-                    int(row[4]), str(row[5]) if row[5] is not None else None,
+                    parse_sql_integer(row[4]), str(row[5]) if row[5] is not None else None,
                     str(row[6]) if row[6] is not None else None,
                     str(row[7]) if row[7] is not None else None,
-                    int(row[8]) if row[8] is not None else None,
-                    bool(row[9]) if row[9] is not None else None,
-                    bool(row[10]) if row[10] is not None else None,
+                    parse_sql_integer(row[8]) if row[8] is not None else None,
+                    _claimengine_bool(row[9]),
+                    _claimengine_bool(row[10]),
                 )
             )
     return {query_id: (query, tuple(examples)) for query_id, (query, examples) in corpus.items()}
