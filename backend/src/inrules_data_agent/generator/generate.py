@@ -1247,30 +1247,27 @@ def select_ddls(
 @lru_cache(maxsize=64)
 def _read_live_schema_table(database: str, schema: str, table: str, jurisdiction: str = "IL") -> str | None:
     try:
-        from ..app import _db_connect
+        from ..sql_executor import get_sql_executor
 
-        conn = _db_connect(jurisdiction, timeout=10)
-        try:
-            cursor = conn.cursor()
-            cursor.execute(
-                f"""
-                SELECT
-                    COLUMN_NAME,
-                    DATA_TYPE,
-                    CHARACTER_MAXIMUM_LENGTH,
-                    NUMERIC_PRECISION,
-                    NUMERIC_SCALE,
-                    IS_NULLABLE,
-                    ORDINAL_POSITION
-                FROM [{database}].INFORMATION_SCHEMA.COLUMNS
-                WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
-                ORDER BY ORDINAL_POSITION
-                """,
-                (schema, table),
-            )
-            rows = cursor.fetchall()
-        finally:
-            conn.close()
+        executor = get_sql_executor(jurisdiction)
+        # Escape single quotes in identifiers for safety
+        safe_schema = schema.replace("'", "''")
+        safe_table = table.replace("'", "''")
+        sql = f"""
+            SELECT
+                COLUMN_NAME,
+                DATA_TYPE,
+                CHARACTER_MAXIMUM_LENGTH,
+                NUMERIC_PRECISION,
+                NUMERIC_SCALE,
+                IS_NULLABLE,
+                ORDINAL_POSITION
+            FROM [{database}].INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = '{safe_schema}' AND TABLE_NAME = '{safe_table}'
+            ORDER BY ORDINAL_POSITION
+        """
+        result = executor.execute(sql, max_rows=500)
+        rows = result.rows
     except Exception as exc:
         print(f"[select_ddls] live schema lookup failed for {database}.{schema}.{table}: {exc}")
         return None

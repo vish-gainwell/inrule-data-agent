@@ -351,8 +351,10 @@ def get_sql_executor(jurisdiction: str = "IL") -> SQLExecutor:
     if state not in _executor_cache:
         mode = get_executor_mode(state)
         if mode == "mcp":
+            print(f"Using MCP executor for {state}")
             _executor_cache[state] = MCPSQLExecutor(state)
         else:
+            print(f"Using Direct executor for {state}")
             _executor_cache[state] = DirectSQLExecutor(state)
 
     return _executor_cache[state]
