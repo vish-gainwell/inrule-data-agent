@@ -47,7 +47,7 @@ def test_load_reuse_corpus_from_claimengine():
     )
     match = find_reuse_match(generated, corpus)
     assert match is not None
-    assert match.proposed_query_params == {"ParamName": "Medicare_Age_Years"}
+    assert match.proposed_query_params == {"ParamName": "Medicare_Age_Years", ":output": "PARAMETER_VALUE"}
 
 
 def test_load_querytext_rows_from_claimengine():

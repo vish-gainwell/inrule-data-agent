@@ -135,8 +135,11 @@ def test_select_ddls_falls_back_to_packaged_catalog_when_qdrant_fails():
     ):
         result = select_ddls("Return active member rate-code values")
 
-    assert len(result) == 64
+    assert len(result) == 67
     assert "[InMemory].[dbo]" in result[0]
+    assert any("CREATE TABLE [HRX].[dbo].[NDC_Rebate_Mstr]" in ddl for ddl in result)
+    assert any("CREATE TABLE [plandata_rx_production].[dbo].[memberattribute]" in ddl for ddl in result)
+    assert any("CREATE TABLE [plandata_rx_production].[dbo].[providerattribute]" in ddl for ddl in result)
     assert any("[HRX].[dbo].[NCPDP_Reject_Codes]" in ddl for ddl in result)
     assert any("[plandata_rx_production].[dbo].[claim]" in ddl for ddl in result)
     assert any("[HRX].[dbo].[DrugCoverage]" in ddl for ddl in result)
