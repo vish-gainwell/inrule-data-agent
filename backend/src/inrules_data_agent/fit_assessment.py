@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from inrules_data_agent import runtime_config
+
 import json
 import os
 import re
@@ -70,10 +72,10 @@ Return JSON with exactly these keys:
 def _build_llm_client(jurisdiction: str = "IL") -> tuple[OpenAI, str]:
     environment = _configured_environment()
     state = str(jurisdiction or "").strip().upper()
-    timeout_seconds = float(os.environ.get("OPENAI_TIMEOUT_SECONDS", "180"))
+    timeout_seconds = float(runtime_config.get("OPENAI_TIMEOUT_SECONDS", "180"))
 
     if environment == "LOCAL":
-        if os.environ.get("KUBERNETES_SERVICE_HOST"):
+        if runtime_config.get("KUBERNETES_SERVICE_HOST"):
             raise EnvironmentError(
                 "ENVIRONMENT=LOCAL is not allowed inside Kubernetes"
             )
@@ -81,16 +83,16 @@ def _build_llm_client(jurisdiction: str = "IL") -> tuple[OpenAI, str]:
             raise EnvironmentError(
                 f"ENVIRONMENT=LOCAL supports IL, LA and BASE only, not {state}"
             )
-        api_key = os.environ.get("OPENAI_API_KEY")
+        api_key = runtime_config.get("OPENAI_API_KEY")
         if not api_key:
             raise EnvironmentError("OPENAI_API_KEY is not set")
-        model = os.environ.get("OPENAI_MODEL", "gpt-5.6-luna")
+        model = runtime_config.get("OPENAI_MODEL", "gpt-5.6-luna")
         base_url = (
-            os.environ.get("OPENAI_BASE_URL")
-            or os.environ.get("OPENAI_API_BASE")
+            runtime_config.get("OPENAI_BASE_URL")
+            or runtime_config.get("OPENAI_API_BASE")
             or "https://us.api.openai.com/v1"
         )
-        verify_ssl = os.environ.get("OPENAI_VERIFY_SSL", "false").lower() in {
+        verify_ssl = runtime_config.get("OPENAI_VERIFY_SSL", "false").lower() in {
             "1", "true", "yes",
         }
         http_client = httpx.Client(verify=verify_ssl, timeout=timeout_seconds)
@@ -99,11 +101,11 @@ def _build_llm_client(jurisdiction: str = "IL") -> tuple[OpenAI, str]:
             client_kwargs["base_url"] = base_url
         return OpenAI(**client_kwargs), model
 
-    project = os.environ.get(f"BEDROCK_PROJECT_{state}")
+    project = runtime_config.get(f"BEDROCK_PROJECT_{state}")
     if not project:
         raise EnvironmentError(f"BEDROCK_PROJECT_{state} is not configured")
-    model = os.environ.get("BEDROCK_MODEL", "openai.gpt-5.5")
-    region = os.environ.get("BEDROCK_REGION", "us-east-1")
+    model = runtime_config.get("BEDROCK_MODEL", "openai.gpt-5.5")
+    region = runtime_config.get("BEDROCK_REGION", "us-east-1")
     client = OpenAI(
         provider=bedrock(region=region, api_key=None),
         project=project,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from inrules_data_agent import runtime_config
+
 import os
 import re
 import time
@@ -9,7 +11,6 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
-from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -24,7 +25,6 @@ from .retrieval.querytext_shadow import (
     reuse_matching_enabled,
 )
 
-load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 
 class Step(BaseModel):
@@ -72,13 +72,13 @@ def _data_agent_runtime() -> dict[str, str | None]:
     provider_metadata = provider_runtime_metadata()
     provider = provider_metadata["provider"]
     model = (
-        os.environ.get("OPENAI_MODEL")
+        runtime_config.get("OPENAI_MODEL")
         if provider == "openai_legacy"
-        else os.environ.get("BEDROCK_MODEL")
+        else runtime_config.get("BEDROCK_MODEL")
     )
     return {
         "package_version": _package_version(),
-        "build_sha": os.environ.get("DATA_AGENT_BUILD_SHA"),
+        "build_sha": runtime_config.get("DATA_AGENT_BUILD_SHA"),
         "implementation_path": str(Path(__file__).resolve()),
         "model": model,
         **provider_metadata,
@@ -157,7 +157,12 @@ def _query_task_for_step(step: Step) -> str:
     return _with_result_shape(step.business_meaning, step.query_result_shape)
 
 
-def build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str, Any]:
+def build_generate_queries_response(request: GenerateQueriesRequest, configuration: dict[str, str] | None = None) -> dict[str, Any]:
+    with runtime_config.configured(configuration):
+        return _build_generate_queries_response(request)
+
+
+def _build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str, Any]:
     step_queries = []
     unmatched_steps = []
     inconclusive_steps = []
@@ -394,12 +399,12 @@ def _json_safe(value: Any) -> Any:
 def _resolve_db_vars(jurisdiction: str) -> dict[str, str]:
     """Resolve DB connection vars from ``{STATE}_GROUNDTRUTH_SQL_*`` env vars."""
     prefix = f"{jurisdiction.strip().upper()}_GROUNDTRUTH_SQL"
-    hostname = os.environ.get(f"{prefix}_HOST", "").strip()
-    port = os.environ.get(f"{prefix}_PORT", "").strip() or "1433"
-    username = os.environ.get(f"{prefix}_USERNAME", "").strip()
-    password = os.environ.get(f"{prefix}_PASSWORD", "")
-    database = os.environ.get(f"{prefix}_DATABASE", "").strip()
-    trust = os.environ.get("DB_TRUST_SERVER_CERTIFICATE", "yes")
+    hostname = runtime_config.get(f"{prefix}_HOST", "").strip()
+    port = runtime_config.get(f"{prefix}_PORT", "").strip() or "1433"
+    username = runtime_config.get(f"{prefix}_USERNAME", "").strip()
+    password = runtime_config.get(f"{prefix}_PASSWORD", "")
+    database = runtime_config.get(f"{prefix}_DATABASE", "").strip()
+    trust = runtime_config.get("DB_TRUST_SERVER_CERTIFICATE", "yes")
 
     missing = [
         name
@@ -503,3 +508,8 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
+
+@app.on_event("startup")
+def _load_standalone_secrets():
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parents[2] / ".env")

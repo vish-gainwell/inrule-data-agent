@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from inrules_data_agent import runtime_config
+
 import hashlib
 import math
 import os
@@ -9,13 +11,10 @@ from collections import Counter
 from pathlib import Path
 
 import httpx
-from dotenv import load_dotenv
 from openai import OpenAI
 from qdrant_client import QdrantClient, models
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[4]
-load_dotenv(_PROJECT_ROOT / ".env")
-load_dotenv(_PROJECT_ROOT / "backend" / ".env")
 
 _TABLE_RE = re.compile(
     r"\bCREATE\s+TABLE\s+((?:\[[^\]]+\]|[A-Za-z_]\w*)"
@@ -28,30 +27,30 @@ _NAMESPACE = uuid.UUID("f1391586-9f46-4b05-9456-ff26680bcde3")
 
 
 def qdrant_enabled() -> bool:
-    return os.environ.get("QDRANT_ENABLED", "false").lower() in {"1", "true", "yes"}
+    return runtime_config.get("QDRANT_ENABLED", "false").lower() in {"1", "true", "yes"}
 
 
 def _settings() -> dict[str, str | int]:
     return {
-        "url": os.environ.get("QDRANT_URL", "http://localhost:6333"),
-        "collection": os.environ.get("QDRANT_COLLECTION", "inrule_schema"),
-        "embedding_model": os.environ.get(
+        "url": runtime_config.get("QDRANT_URL", "http://localhost:6333"),
+        "collection": runtime_config.get("QDRANT_COLLECTION", "inrule_schema"),
+        "embedding_model": runtime_config.get(
             "OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"
         ),
         "embedding_dimensions": int(
-            os.environ.get("OPENAI_EMBEDDING_DIMENSIONS", "1536")
+            runtime_config.get("OPENAI_EMBEDDING_DIMENSIONS", "1536")
         ),
-        "dense_limit": int(os.environ.get("SCHEMA_RETRIEVAL_DENSE_LIMIT", "20")),
-        "sparse_limit": int(os.environ.get("SCHEMA_RETRIEVAL_SPARSE_LIMIT", "20")),
-        "final_limit": int(os.environ.get("SCHEMA_RETRIEVAL_FINAL_LIMIT", "8")),
+        "dense_limit": int(runtime_config.get("SCHEMA_RETRIEVAL_DENSE_LIMIT", "20")),
+        "sparse_limit": int(runtime_config.get("SCHEMA_RETRIEVAL_SPARSE_LIMIT", "20")),
+        "final_limit": int(runtime_config.get("SCHEMA_RETRIEVAL_FINAL_LIMIT", "8")),
     }
 
 
 def _openai_client() -> OpenAI:
-    api_key = os.environ.get("OPENAI_API_KEY")
+    api_key = runtime_config.get("OPENAI_API_KEY")
     if not api_key:
         raise RuntimeError("OPENAI_API_KEY is required for schema embeddings")
-    verify_ssl = os.environ.get("OPENAI_VERIFY_SSL", "false").lower() in {
+    verify_ssl = runtime_config.get("OPENAI_VERIFY_SSL", "false").lower() in {
         "1",
         "true",
         "yes",
@@ -60,7 +59,7 @@ def _openai_client() -> OpenAI:
         "api_key": api_key,
         "http_client": httpx.Client(verify=verify_ssl, timeout=60.0),
     }
-    base_url = os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_API_BASE")
+    base_url = runtime_config.get("OPENAI_BASE_URL") or runtime_config.get("OPENAI_API_BASE")
     if base_url:
         kwargs["base_url"] = base_url
     return OpenAI(**kwargs)

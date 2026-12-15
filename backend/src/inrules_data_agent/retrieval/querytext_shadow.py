@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from inrules_data_agent import runtime_config
+
 import os
 import re
 import sqlite3
@@ -166,7 +168,7 @@ _NOLOCK_RE = re.compile(r"\(\s*nolock\s*\)", re.IGNORECASE)
 
 
 def shadow_matching_enabled() -> bool:
-    return os.environ.get("DATAQUERY_SHADOW_ENABLED", "false").lower() in {
+    return runtime_config.get("DATAQUERY_SHADOW_ENABLED", "false").lower() in {
         "1",
         "true",
         "yes",
@@ -175,7 +177,7 @@ def shadow_matching_enabled() -> bool:
 
 def reuse_matching_enabled() -> bool:
     """Reuse is a core Data Agent function; disable only for offline development."""
-    return os.environ.get("DATAQUERY_REUSE_ENABLED", "true").lower() in {
+    return runtime_config.get("DATAQUERY_REUSE_ENABLED", "true").lower() in {
         "1",
         "true",
         "yes",
@@ -296,7 +298,7 @@ def _db_connect(jurisdiction: str, *, timeout: int = 15):
 
 
 def _catalog_path() -> Path:
-    configured = os.environ.get(_CATALOG_ENVIRONMENT_VARIABLE)
+    configured = runtime_config.get(_CATALOG_ENVIRONMENT_VARIABLE)
     return Path(configured).expanduser() if configured else _PACKAGED_CATALOG_PATH
 
 
@@ -449,10 +451,10 @@ def _load_reuse_corpus_from_claimengine(jurisdiction: str) -> dict[int, tuple[St
 
 def _postgresql_groundtruth_dsn(jurisdiction: str = "IL") -> str | None:
     state = jurisdiction.strip().upper()
-    schema = os.environ.get(f"{state}_GROUNDTRUTH_DATABASE_SCHEMA")
+    schema = runtime_config.get(f"{state}_GROUNDTRUTH_DATABASE_SCHEMA")
     if not schema:
         return None
-    url = os.environ.get("CLAIM_EDITS_DATABASE_URL", "")
+    url = runtime_config.get("CLAIM_EDITS_DATABASE_URL", "")
     if not url:
         return None
     prefix = "postgresql+psycopg2://"
@@ -468,7 +470,7 @@ def _load_reuse_corpus_from_postgresql(jurisdiction: str = "IL") -> dict[int, tu
     dsn = _postgresql_groundtruth_dsn(state)
     if not dsn:
         raise EnvironmentError(f"PostgreSQL groundtruth connection not configured for {state}")
-    schema = os.environ[f"{state}_GROUNDTRUTH_DATABASE_SCHEMA"]
+    schema = runtime_config.get(f"{state}_GROUNDTRUTH_DATABASE_SCHEMA")
     with psycopg2.connect(dsn) as conn:
         conn.set_session(readonly=True)
         with conn.cursor() as cur:

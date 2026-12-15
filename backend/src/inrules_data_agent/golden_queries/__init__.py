@@ -1,6 +1,8 @@
 """Reviewed intent/SQL examples for generation; never execution or reuse authority."""
 from __future__ import annotations
 
+from inrules_data_agent import runtime_config
+
 import json
 import logging
 import math
@@ -152,7 +154,7 @@ def _ddl_tables(ddl: str) -> dict[str, set[str]]:
 
 
 def select_golden_queries(business_meaning: str, ddl_context: str) -> tuple[tuple[GoldenEntry, GoldenVariant], ...]:
-    enabled = os.getenv("GOLDEN_QUERY_EXAMPLES_ENABLED", "true").strip().casefold()
+    enabled = runtime_config.get("GOLDEN_QUERY_EXAMPLES_ENABLED", "true").strip().casefold()
     if enabled not in {"true", "1", "yes", "on"}:
         logger.log(logging.INFO if enabled in {"false", "0", "no", "off"} else logging.WARNING,
                    "golden_query_selection", extra={"golden_reason": "disabled_or_invalid_configuration"})
