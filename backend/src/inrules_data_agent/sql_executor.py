@@ -10,7 +10,7 @@ Usage:
     executor = get_sql_executor("MO")  # Get executor for Missouri
     result = executor.execute("SELECT 1")
 
-Configuration (via environment variables):
+Configuration (via runtime_config, which reads from request context or env vars):
 
     Per-jurisdiction mode selection:
         {STATE}_SQL_EXECUTOR_MODE=direct|mcp  # e.g., MO_SQL_EXECUTOR_MODE=mcp
@@ -25,14 +25,15 @@ Configuration (via environment variables):
         DB_TRUST_SERVER_CERTIFICATE
 
     MCP mode (routes through MCP server):
-        MCP_SERVER_URL=http://localhost:5001
-        {STATE}_MCP_TENANT_ID=Missouri        # Maps state code to MCP tenant name
-        MCP_TIMEOUT_SECONDS=60
+        MCP_SERVER_URL=http://localhost:5001         # Overridable per state
+        {STATE}_MCP_TENANT_ID=Missouri                # Maps state code to MCP tenant name
+        MCP_TIMEOUT_SECONDS=60                       # Overridable per state
+        {STATE}_MCP_DATABASE=                         # Optional per-state database override
 
 Example - Route only Missouri through MCP, keep others direct:
     MO_SQL_EXECUTOR_MODE=mcp
     MO_MCP_TENANT_ID=Missouri
-    MCP_SERVER_URL=http://localhost:5001
+    MO_MCP_SERVER_URL=http://localhost:5001
 
     IL_SQL_EXECUTOR_MODE=direct  # or just omit (direct is default)
     IL_GROUNDTRUTH_SQL_HOST=...
@@ -40,7 +41,7 @@ Example - Route only Missouri through MCP, keep others direct:
 """
 from __future__ import annotations
 
-import os
+import math
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -50,6 +51,8 @@ from typing import Any, Literal
 
 import httpx
 import pymssql
+
+from inrules_data_agent import runtime_config
 
 # Supported jurisdictions
 JURISDICTIONS = Literal["IL", "MO", "LA", "BASE"]
@@ -127,12 +130,12 @@ class DirectSQLExecutor(SQLExecutor):
             return self._connection_params
 
         prefix = f"{self.jurisdiction}_GROUNDTRUTH_SQL"
-        hostname = os.environ.get(f"{prefix}_HOST", "").strip()
-        port = os.environ.get(f"{prefix}_PORT", "").strip() or "1433"
-        username = os.environ.get(f"{prefix}_USERNAME", "").strip()
-        password = os.environ.get(f"{prefix}_PASSWORD", "")
-        database = os.environ.get(f"{prefix}_DATABASE", "").strip()
-        trust = os.environ.get("DB_TRUST_SERVER_CERTIFICATE", "yes")
+        hostname = runtime_config.get(f"{prefix}_HOST", "").strip()
+        port = runtime_config.get(f"{prefix}_PORT", "").strip() or "1433"
+        username = runtime_config.get(f"{prefix}_USERNAME", "").strip()
+        password = runtime_config.get(f"{prefix}_PASSWORD", "")
+        database = runtime_config.get(f"{prefix}_DATABASE", "").strip()
+        trust = runtime_config.get("DB_TRUST_SERVER_CERTIFICATE", "yes")
 
         missing = [
             name
@@ -206,9 +209,9 @@ class DirectSQLExecutor(SQLExecutor):
         return {
             "executor": "direct",
             "jurisdiction": self.jurisdiction,
-            "hostname": os.environ.get(f"{prefix}_HOST"),
-            "port": os.environ.get(f"{prefix}_PORT", "1433"),
-            "database": os.environ.get(f"{prefix}_DATABASE"),
+            "hostname": runtime_config.get(f"{prefix}_HOST"),
+            "port": runtime_config.get(f"{prefix}_PORT", "1433"),
+            "database": runtime_config.get(f"{prefix}_DATABASE"),
         }
 
     @property
@@ -226,17 +229,36 @@ class MCPSQLExecutor(SQLExecutor):
 
     def __init__(self, jurisdiction: str) -> None:
         super().__init__(jurisdiction)
-        self.mcp_url = os.environ.get("MCP_SERVER_URL", "http://localhost:5001")
-        self.timeout = float(os.environ.get("MCP_TIMEOUT_SECONDS", "60"))
+        self.mcp_url = runtime_config.get(
+            f"{self.jurisdiction}_MCP_SERVER_URL",
+            runtime_config.get("MCP_SERVER_URL", "http://localhost:5001"),
+        ).strip().rstrip("/")
+        url = httpx.URL(self.mcp_url)
+        if url.scheme not in {"http", "https"} or not url.host:
+            raise ValueError(f"MCP_SERVER_URL must be an HTTP(S) URL for {self.jurisdiction}")
+
+        timeout = runtime_config.get(
+            f"{self.jurisdiction}_MCP_TIMEOUT_SECONDS",
+            runtime_config.get("MCP_TIMEOUT_SECONDS", "60"),
+        )
+        error = f"MCP_TIMEOUT_SECONDS must be a positive number for {self.jurisdiction}"
+        try:
+            self.timeout = float(timeout)
+        except ValueError as exc:
+            raise ValueError(error) from exc
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
+            raise ValueError(error)
 
         # Get tenant ID: check state-specific override, then default mapping
         self.tenant_id = (
-            os.environ.get(f"{self.jurisdiction}_MCP_TENANT_ID", "").strip()
+            runtime_config.get(f"{self.jurisdiction}_MCP_TENANT_ID", "").strip()
             or DEFAULT_MCP_TENANTS.get(self.jurisdiction, self.jurisdiction)
         )
 
         # Optional: specific database to use (otherwise uses tenant default)
-        self.database = os.environ.get(f"{self.jurisdiction}_MCP_DATABASE", "").strip()
+        self.database = runtime_config.get(
+            f"{self.jurisdiction}_MCP_DATABASE", ""
+        ).strip()
 
     def execute(self, sql: str, max_rows: int = 500) -> SQLResult:
         import time
@@ -332,19 +354,19 @@ def get_executor_mode(jurisdiction: str) -> str:
     Get the configured executor mode for a jurisdiction.
 
     Priority:
-    1. {STATE}_SQL_EXECUTOR_MODE env var (e.g., MO_SQL_EXECUTOR_MODE=mcp)
-    2. SQL_EXECUTOR_MODE env var (global default)
+    1. {STATE}_SQL_EXECUTOR_MODE config (e.g., MO_SQL_EXECUTOR_MODE=mcp)
+    2. SQL_EXECUTOR_MODE config (global default)
     3. "direct" (hardcoded default)
     """
     state = jurisdiction.strip().upper()
 
     # Check state-specific override first
-    state_mode = os.environ.get(f"{state}_SQL_EXECUTOR_MODE", "").strip().lower()
+    state_mode = runtime_config.get(f"{state}_SQL_EXECUTOR_MODE", "").strip().lower()
     if state_mode in ("direct", "mcp"):
         return state_mode
 
     # Fall back to global default
-    global_mode = os.environ.get("SQL_EXECUTOR_MODE", "direct").strip().lower()
+    global_mode = runtime_config.get("SQL_EXECUTOR_MODE", "direct").strip().lower()
     return global_mode if global_mode in ("direct", "mcp") else "direct"
 
 
@@ -352,7 +374,8 @@ def get_sql_executor(jurisdiction: str = "IL") -> SQLExecutor:
     """
     Get the configured SQL executor for a jurisdiction.
 
-    Returns a cached executor instance. Use reset_executor() to clear cache.
+    Caches standalone executors. Request-scoped settings get a fresh executor.
+    Use reset_executor() to clear the standalone cache.
 
     Args:
         jurisdiction: State code (IL, MO, LA, BASE)
@@ -361,17 +384,15 @@ def get_sql_executor(jurisdiction: str = "IL") -> SQLExecutor:
         SQLExecutor instance (DirectSQLExecutor or MCPSQLExecutor)
     """
     state = jurisdiction.strip().upper()
+    request_scoped = runtime_config.is_configured()
+    if not request_scoped and state in _executor_cache:
+        return _executor_cache[state]
 
-    if state not in _executor_cache:
-        mode = get_executor_mode(state)
-        if mode == "mcp":
-            print(f"Using MCP executor for {state}")
-            _executor_cache[state] = MCPSQLExecutor(state)
-        else:
-            print(f"Using Direct executor for {state}")
-            _executor_cache[state] = DirectSQLExecutor(state)
-
-    return _executor_cache[state]
+    mode = get_executor_mode(state)
+    executor = MCPSQLExecutor(state) if mode == "mcp" else DirectSQLExecutor(state)
+    if not request_scoped:
+        _executor_cache[state] = executor
+    return executor
 
 
 def reset_executor(jurisdiction: str | None = None) -> None:
