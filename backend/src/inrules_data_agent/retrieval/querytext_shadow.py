@@ -16,6 +16,7 @@ from sqlglot import exp
 from sqlglot.errors import OptimizeError, ParseError, TokenError
 from sqlglot.expressions import Expression
 
+from ..sql_executor import parse_sql_integer
 from ..sql_grounding import query_source_tables
 
 _DB_ID_DATABASE = {
@@ -302,12 +303,6 @@ class DataQueryCatalogError(RuntimeError):
     """The local catalog cannot safely be used for reuse validation."""
 
 
-def _db_connect(jurisdiction: str, *, timeout: int = 15):
-    from ..app import _db_connect as _app_db_connect
-
-    return _app_db_connect(jurisdiction, timeout=timeout)
-
-
 def _catalog_path() -> Path:
     configured = runtime_config.get(_CATALOG_ENVIRONMENT_VARIABLE)
     return Path(configured).expanduser() if configured else _PACKAGED_CATALOG_PATH
@@ -381,80 +376,89 @@ def _load_catalog_querytext_rows(path: Path) -> tuple[StoredQueryText, ...]:
     return tuple(query for query, _ in corpus.values())
 
 
+def _claimengine_bool(value: object) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        flag = value.strip().lower()
+        if flag in ("true", "false"):
+            return flag == "true"
+        return bool(parse_sql_integer(flag))
+    return bool(value)
+
+
 def _load_querytext_rows_from_claimengine(jurisdiction: str) -> tuple[StoredQueryText, ...]:
-    conn = _db_connect(jurisdiction, timeout=15)
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT DataQueryId, Name, DbId, QueryText
-            FROM [ClaimEngine].[dbo].[DataQuery]
-            WHERE QueryType = 'select' AND QueryText IS NOT NULL
-            """
-        )
-        rows = cursor.fetchall()
-    finally:
-        conn.close()
+    from ..sql_executor import get_sql_executor
+
+    executor = get_sql_executor(jurisdiction)
+    result = executor.execute(
+        """
+        SELECT DataQueryId, Name, DbId, QueryText
+        FROM [ClaimEngine].[dbo].[DataQuery]
+        WHERE QueryType = 'select' AND QueryText IS NOT NULL
+        """,
+        max_rows=10000,
+    )
     return tuple(
-        StoredQueryText(int(row[0]), str(row[1]), int(row[2]), str(row[3]))
-        for row in rows
+        StoredQueryText(parse_sql_integer(row[0]), str(row[1]), parse_sql_integer(row[2]), str(row[3]))
+        for row in result.rows
     )
 
 
 def _load_reuse_corpus_from_claimengine(jurisdiction: str) -> dict[int, tuple[StoredQueryText, tuple[DataQueryAssignmentExample, ...]]]:
-    conn = _db_connect(jurisdiction, timeout=15)
+    from ..sql_executor import get_sql_executor
+
+    executor = get_sql_executor(jurisdiction)
     try:
-        cursor = conn.cursor()
-        try:
-            cursor.execute(
-                """
-                SELECT
-                    dq.DataQueryId, dq.Name, dq.DbId, dq.QueryText,
-                    dp.DataPackageId, dp.DataPackageName,
-                    dpdq.QueryParams, dpdq.ReturnVals, dpdq.Priority,
-                    dpdq.Active, dpdq.IsDataSet
-                FROM [ClaimEngine].[dbo].[DataQuery] dq
-                LEFT JOIN [ClaimEngine].[dbo].[DataPackageDataQuery] dpdq
-                    ON dpdq.DataQuery_Id = dq.DataQueryId
-                LEFT JOIN [ClaimEngine].[dbo].[DataPackage] dp
-                    ON dp.DataPackageId = dpdq.DataPackage_Id
-                WHERE dq.QueryType = 'select' AND dq.QueryText IS NOT NULL
-                ORDER BY dq.DataQueryId, dpdq.Priority
-                """
-            )
-            rows = cursor.fetchall()
-        except Exception as exc:
-            print(
-                "[dataquery_reuse] assignment metadata unavailable; "
-                f"matching against DataQuery templates only: {exc}"
-            )
-            cursor.execute(
-                """
-                SELECT
-                    dq.DataQueryId, dq.Name, dq.DbId, dq.QueryText,
-                    NULL, NULL, NULL, NULL, NULL, NULL, NULL
-                FROM [ClaimEngine].[dbo].[DataQuery] dq
-                WHERE dq.QueryType = 'select' AND dq.QueryText IS NOT NULL
-                ORDER BY dq.DataQueryId
-                """
-            )
-            rows = cursor.fetchall()
-    finally:
-        conn.close()
+        result = executor.execute(
+            """
+            SELECT
+                dq.DataQueryId, dq.Name, dq.DbId, dq.QueryText,
+                dp.DataPackageId, dp.DataPackageName,
+                dpdq.QueryParams, dpdq.ReturnVals, dpdq.Priority,
+                dpdq.Active, dpdq.IsDataSet
+            FROM [ClaimEngine].[dbo].[DataQuery] dq
+            LEFT JOIN [ClaimEngine].[dbo].[DataPackageDataQuery] dpdq
+                ON dpdq.DataQuery_Id = dq.DataQueryId
+            LEFT JOIN [ClaimEngine].[dbo].[DataPackage] dp
+                ON dp.DataPackageId = dpdq.DataPackage_Id
+            WHERE dq.QueryType = 'select' AND dq.QueryText IS NOT NULL
+            ORDER BY dq.DataQueryId, dpdq.Priority
+            """,
+            max_rows=50000,
+        )
+        rows = result.rows
+    except Exception as exc:
+        print(
+            "[dataquery_reuse] assignment metadata unavailable; "
+            f"matching against DataQuery templates only: {exc}"
+        )
+        result = executor.execute(
+            """
+            SELECT
+                dq.DataQueryId, dq.Name, dq.DbId, dq.QueryText,
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL
+            FROM [ClaimEngine].[dbo].[DataQuery] dq
+            WHERE dq.QueryType = 'select' AND dq.QueryText IS NOT NULL
+            ORDER BY dq.DataQueryId
+            """,
+            max_rows=50000,
+        )
+        rows = result.rows
     corpus: dict[int, tuple[StoredQueryText, list[DataQueryAssignmentExample]]] = {}
     for row in rows:
-        query = StoredQueryText(int(row[0]), str(row[1]), int(row[2]), str(row[3]))
+        query = StoredQueryText(parse_sql_integer(row[0]), str(row[1]), parse_sql_integer(row[2]), str(row[3]))
         if query.data_query_id not in corpus:
             corpus[query.data_query_id] = (query, [])
         if row[4] is not None:
             corpus[query.data_query_id][1].append(
                 DataQueryAssignmentExample(
-                    int(row[4]), str(row[5]) if row[5] is not None else None,
+                    parse_sql_integer(row[4]), str(row[5]) if row[5] is not None else None,
                     str(row[6]) if row[6] is not None else None,
                     str(row[7]) if row[7] is not None else None,
-                    int(row[8]) if row[8] is not None else None,
-                    bool(row[9]) if row[9] is not None else None,
-                    bool(row[10]) if row[10] is not None else None,
+                    parse_sql_integer(row[8]) if row[8] is not None else None,
+                    _claimengine_bool(row[9]),
+                    _claimengine_bool(row[10]),
                 )
             )
     return {query_id: (query, tuple(examples)) for query_id, (query, examples) in corpus.items()}
