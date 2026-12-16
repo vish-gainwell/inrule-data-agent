@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from inrules_data_agent import runtime_config
+
 import json
 import os
 import re
@@ -10,7 +12,6 @@ from typing import Any, cast
 
 import httpx
 import sqlglot
-from dotenv import load_dotenv
 from openai import OpenAI
 from openai.providers import bedrock
 from sqlglot import exp
@@ -38,7 +39,6 @@ from ..sql_grounding import (
     requested_output_fields,
 )
 
-load_dotenv(Path(__file__).resolve().parents[3] / ".env")
 
 
 _SCHEMA_DIR = Path(__file__).resolve().parent.parent / "schema"
@@ -1369,7 +1369,7 @@ _SUPPORTED_ENVIRONMENTS = frozenset({"LOCAL", "DEV", "SIT", "UAT", "PROD"})
 
 
 def _configured_environment() -> str:
-    raw_environment = os.environ.get("ENVIRONMENT")
+    raw_environment = runtime_config.get("ENVIRONMENT")
     environment = str(raw_environment or "").strip().upper()
     if not environment:
         raise EnvironmentError(
@@ -1387,7 +1387,7 @@ def provider_runtime_metadata() -> dict[str, str | None]:
     """Return non-secret provider configuration details for runtime metadata."""
     try:
         environment = _configured_environment()
-        if environment == "LOCAL" and os.environ.get("KUBERNETES_SERVICE_HOST"):
+        if environment == "LOCAL" and runtime_config.get("KUBERNETES_SERVICE_HOST"):
             raise EnvironmentError(
                 "ENVIRONMENT=LOCAL is not allowed inside Kubernetes"
             )
@@ -1398,7 +1398,7 @@ def provider_runtime_metadata() -> dict[str, str | None]:
             "configuration_error": None,
         }
     except EnvironmentError as exc:
-        raw_environment = os.environ.get("ENVIRONMENT")
+        raw_environment = runtime_config.get("ENVIRONMENT")
         return {
             "environment": str(raw_environment).strip().upper() if raw_environment else None,
             "provider": None,
@@ -1419,7 +1419,7 @@ def _call_configured_provider(
     state = str(jurisdiction or "").strip().upper()
 
     if environment == "LOCAL":
-        if os.environ.get("KUBERNETES_SERVICE_HOST"):
+        if runtime_config.get("KUBERNETES_SERVICE_HOST"):
             raise EnvironmentError(
                 "ENVIRONMENT=LOCAL is not allowed inside Kubernetes"
             )
@@ -1457,13 +1457,13 @@ def _call_bedrock(
     jurisdiction: str = "IL",
 ) -> str | None:
     state = str(jurisdiction or "").strip().upper()
-    project = os.environ.get(f"BEDROCK_PROJECT_{state}")
+    project = runtime_config.get(f"BEDROCK_PROJECT_{state}")
     if not project:
         raise EnvironmentError(f"BEDROCK_PROJECT_{state} is not configured")
 
-    model = os.environ.get("BEDROCK_MODEL", "openai.gpt-5.5")
-    region = os.environ.get("BEDROCK_REGION", "us-east-1")
-    timeout_seconds = float(os.environ.get("OPENAI_TIMEOUT_SECONDS", "180"))
+    model = runtime_config.get("BEDROCK_MODEL", "openai.gpt-5.5")
+    region = runtime_config.get("BEDROCK_REGION", "us-east-1")
+    timeout_seconds = float(runtime_config.get("OPENAI_TIMEOUT_SECONDS", "180"))
     client = OpenAI(
         provider=bedrock(region=region, api_key=None),
         project=project,
@@ -1489,19 +1489,19 @@ def _call_openai_legacy(
     acceptance_criteria: str | list[str] | None = None,
     draft_mode: bool = False,
 ) -> str | None:
-    api_key = os.environ.get("OPENAI_API_KEY")
+    api_key = runtime_config.get("OPENAI_API_KEY")
     if not api_key:
         print("[generate_queries_for_step] OPENAI_API_KEY is not set; returning no query")
         return None
 
-    model = os.environ.get("OPENAI_MODEL", "gpt-5.6-luna")
+    model = runtime_config.get("OPENAI_MODEL", "gpt-5.6-luna")
     base_url = (
-        os.environ.get("OPENAI_BASE_URL")
-        or os.environ.get("OPENAI_API_BASE")
+        runtime_config.get("OPENAI_BASE_URL")
+        or runtime_config.get("OPENAI_API_BASE")
         or "https://us.api.openai.com/v1"
     )
-    verify_ssl = os.environ.get("OPENAI_VERIFY_SSL", "false").lower() in {"1", "true", "yes"}
-    timeout_seconds = float(os.environ.get("OPENAI_TIMEOUT_SECONDS", "180"))
+    verify_ssl = runtime_config.get("OPENAI_VERIFY_SSL", "false").lower() in {"1", "true", "yes"}
+    timeout_seconds = float(runtime_config.get("OPENAI_TIMEOUT_SECONDS", "180"))
     http_client = httpx.Client(verify=verify_ssl, timeout=timeout_seconds)
     client_kwargs = {"api_key": api_key, "http_client": http_client}
     if base_url:
