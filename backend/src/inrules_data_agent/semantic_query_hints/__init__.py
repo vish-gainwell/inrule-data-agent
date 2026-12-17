@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from inrules_data_agent import runtime_config
+
 import hashlib
 import logging
 import os
@@ -44,7 +46,7 @@ class SemanticHintDecision:
 
 
 def _configured() -> tuple[bool, str | None]:
-    value = os.environ.get("SEMANTIC_QUERY_HINTS_ENABLED", "true").strip().lower()
+    value = runtime_config.get("SEMANTIC_QUERY_HINTS_ENABLED", "true").strip().lower()
     if value in _TRUE:
         return True, None
     if value in _FALSE:
