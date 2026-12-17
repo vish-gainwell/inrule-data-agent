@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from inrules_data_agent.generator import generate as generate_module
+from inrules_data_agent.sql_executor import SQLResult
 from inrules_data_agent.app import (
     Step,
     _acceptance_criteria_for_step,
@@ -4529,6 +4530,21 @@ def test_select_ddls_includes_enriched_plandata_metadata():
     assert "Ratecode (group num) assigned for the coverage" in coverage_ddl
 
 
+def test_live_schema_formats_numeric_metadata_from_mcp():
+    rows = [
+        ["Code", "varchar", "-1.0", None, None, "YES", "1"],
+        ["Amount", "decimal", None, "18.0", "2.0", "NO", "2"],
+        ["RecordedAt", "datetime2", None, None, "7.0", "YES", "3"],
+    ]
+    with patch("inrules_data_agent.sql_executor.get_sql_executor") as get_executor:
+        get_executor.return_value.execute.return_value = SQLResult(columns=[], rows=rows, row_count=3)
+        ddl = generate_module._read_live_schema_table("HRX", "dbo", "McpMetadataTest", "MO")
+
+    assert "[Code] varchar(max) NULL" in ddl
+    assert "[Amount] decimal(18,2) NOT NULL" in ddl
+    assert "[RecordedAt] datetime2(7) NULL" in ddl
+
+
 def test_select_ddls_adds_live_schema_for_history_support_tables():
     def fake_live_schema(database, schema, table, jurisdiction):
         assert jurisdiction == "MO"
@@ -5582,7 +5598,7 @@ def test_execute_query_returns_results():
     conn.__enter__.return_value = conn
     conn.cursor.return_value = cursor
 
-    with patch("inrules_data_agent.app._db_connect", return_value=conn):
+    with patch("inrules_data_agent.sql_executor.DirectSQLExecutor._connect", return_value=conn):
         client = TestClient(create_app())
         response = client.post(
             "/execute_query",
@@ -5608,7 +5624,7 @@ def test_execute_query_substitutes_placeholders():
     conn.__enter__.return_value = conn
     conn.cursor.return_value = cursor
 
-    with patch("inrules_data_agent.app._db_connect", return_value=conn):
+    with patch("inrules_data_agent.sql_executor.DirectSQLExecutor._connect", return_value=conn):
         client = TestClient(create_app())
         response = client.post(
             "/execute_query",
@@ -5630,7 +5646,7 @@ def test_execute_query_quotes_unquoted_placeholders():
     conn.__enter__.return_value = conn
     conn.cursor.return_value = cursor
 
-    with patch("inrules_data_agent.app._db_connect", return_value=conn):
+    with patch("inrules_data_agent.sql_executor.DirectSQLExecutor._connect", return_value=conn):
         client = TestClient(create_app())
         response = client.post(
             "/execute_query",
@@ -5667,7 +5683,7 @@ def test_execute_query_rejects_non_select():
 
 
 def test_execute_query_db_error_returns_500():
-    with patch("inrules_data_agent.app._db_connect", side_effect=Exception("db down")):
+    with patch("inrules_data_agent.sql_executor.DirectSQLExecutor._connect", side_effect=Exception("db down")):
         client = TestClient(create_app())
         response = client.post(
             "/execute_query",

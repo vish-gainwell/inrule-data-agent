@@ -1,5 +1,7 @@
 from unittest.mock import patch
 
+import pytest
+
 from fastapi.testclient import TestClient
 
 from inrules_data_agent.app import create_app
@@ -14,6 +16,7 @@ from inrules_data_agent.retrieval.querytext_shadow import (
     propose_new_data_query,
     patterns_equivalent,
 )
+from inrules_data_agent.sql_executor import SQLResult
 
 
 def test_strict_match_translates_runtime_placeholder_dialect(monkeypatch):
@@ -403,54 +406,51 @@ def test_proposed_query_parameterizes_in_lists_and_runtime_comparison_values():
     assert proposal.proposed_query_params[":ExpectedCompoundIndicator"] == "1"
 
 
-def test_reuse_corpus_falls_back_to_templates_without_assignment_permissions(tmp_path, monkeypatch):
-    monkeypatch.setenv("DATAQUERY_CATALOG_PATH", str(tmp_path / "missing.sqlite3"))
-
-    class PermissionDenied(Exception):
-        pass
-
-    class FakeCursor:
-        rows = []
-
-        def execute(self, sql):
-            if "DataPackageDataQuery" in sql:
-                raise PermissionDenied("SELECT permission denied")
-            self.rows = [
-                (
-                    68,
-                    "DrugOverrides_ByTypeAndDrugAndDOS",
-                    1,
-                    "select {{:output}} from DrugOverrides where Type = '{{:DrugOverrideType}}'",
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            ]
-            return self
-
-        def fetchall(self):
-            return self.rows
-
-    class FakeConnection:
-        def close(self):
-            pass
-
-        def cursor(self):
-            return FakeCursor()
-
-    with patch(
-        "inrules_data_agent.retrieval.querytext_shadow._db_connect",
-        return_value=FakeConnection(),
-    ):
+def test_reuse_corpus_falls_back_to_templates_without_assignment_permissions():
+    template = [
+        68, "DrugOverrides_ByTypeAndDrugAndDOS", 1,
+        "select {{:output}} from DrugOverrides where Type = '{{:DrugOverrideType}}'",
+        None, None, None, None, None, None, None,
+    ]
+    with patch("inrules_data_agent.sql_executor.get_sql_executor") as get_executor:
+        execute = get_executor.return_value.execute
+        execute.side_effect = [
+            PermissionError("SELECT permission denied"),
+            SQLResult(columns=[], rows=[template], row_count=1),
+        ]
         corpus = load_reuse_corpus("IL")
 
     query, assignments = corpus[68]
     assert query.name == "DrugOverrides_ByTypeAndDrugAndDOS"
     assert assignments == ()
+
+
+def test_claimengine_reuse_corpus_normalizes_mcp_values():
+    sql = "select parameter_value from ndcparameters"
+    direct_rows = [
+        [68, "Assigned", 1, sql, 1003400, "Package", None, None, 0, False, True],
+        [69, "Unassigned", 1, sql, None, None, None, None, None, None, None],
+    ]
+    mcp_rows = [
+        ["68", "Assigned", "1", sql, "1003400.0", "Package", None, None, "0.0", "False", "1"],
+        ["69", "Unassigned", "1", sql, None, None, None, None, None, None, None],
+    ]
+    with patch("inrules_data_agent.sql_executor.get_sql_executor") as get_executor:
+        execute = get_executor.return_value.execute
+        execute.side_effect = [
+            SQLResult(columns=[], rows=rows, row_count=len(rows))
+            for rows in (direct_rows, mcp_rows)
+        ]
+        assert load_reuse_corpus("IL") == load_reuse_corpus("MO")
+
+
+def test_claimengine_reuse_corpus_rejects_fractional_package_id():
+    row = ["68", "Assigned", "1", "select parameter_value from ndcparameters",
+           "1003400.5", "Package", None, None, None, None, None]
+    with patch("inrules_data_agent.sql_executor.get_sql_executor") as get_executor:
+        get_executor.return_value.execute.return_value = SQLResult(columns=[], rows=[row], row_count=1)
+        with pytest.raises(ValueError, match=r"1003400[.]5"):
+            load_reuse_corpus("MO")
 
 
 def test_reuse_match_binds_mixed_literal_and_runtime_drug_override_parameters():

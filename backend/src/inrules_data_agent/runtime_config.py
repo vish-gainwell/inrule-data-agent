@@ -6,6 +6,10 @@ import os
 _values = ContextVar("data_agent_configuration", default=None)
 
 
+def is_configured() -> bool:
+    return _values.get() is not None
+
+
 def get(name, default=None):
     values = _values.get()
     if values is None or name.startswith("KUBERNETES_") or name == "DATA_AGENT_BUILD_SHA":
