@@ -82,9 +82,9 @@ def _build_llm_client(jurisdiction: str = "IL") -> tuple[OpenAI, str]:
             raise EnvironmentError(
                 "ENVIRONMENT=LOCAL is not allowed inside Kubernetes"
             )
-        if state not in {"IL", "LA", "BASE"}:
+        if state not in {"IL", "MO", "LA", "BASE"}:
             raise EnvironmentError(
-                f"ENVIRONMENT=LOCAL supports IL, LA and BASE only, not {state}"
+                f"ENVIRONMENT=LOCAL does not support {state}"
             )
         api_key = runtime_config.get("OPENAI_API_KEY")
         if not api_key:

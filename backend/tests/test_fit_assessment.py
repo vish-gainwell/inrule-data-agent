@@ -6,6 +6,7 @@ import pytest
 
 from inrules_data_agent.app import Step, create_app
 from inrules_data_agent.fit_assessment import (
+    _build_llm_client,
     assess_fit,
     augment_query,
     evaluate_input_data_query,
@@ -32,6 +33,19 @@ def _mock_llm_response(content: dict):
     response = MagicMock()
     response.choices = [choice]
     return response
+
+
+def test_local_mo_fit_uses_openai_only_outside_kubernetes(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "LOCAL")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-key")
+    with patch("inrules_data_agent.fit_assessment.OpenAI") as client, patch(
+        "inrules_data_agent.fit_assessment.httpx.Client"
+    ):
+        _build_llm_client("MO")
+        assert client.call_args.kwargs["api_key"] == "synthetic-key"
+        monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+        with pytest.raises(EnvironmentError, match="LOCAL is not allowed inside Kubernetes"):
+            _build_llm_client("MO")
 
 
 # --- assess_fit tests ---

@@ -114,7 +114,8 @@ def test_deployed_environments_route_to_bedrock(monkeypatch, environment):
     call_openai.assert_not_called()
 
 
-def test_local_il_routes_to_openai_legacy(monkeypatch):
+@pytest.mark.parametrize("state", ["IL", "MO"])
+def test_local_routes_to_openai_legacy(monkeypatch, state):
     monkeypatch.setenv("ENVIRONMENT", "local")
     monkeypatch.setattr(
         generate_module, "_call_openai_legacy", lambda *args, **kwargs: MOCK_SQL
@@ -123,7 +124,7 @@ def test_local_il_routes_to_openai_legacy(monkeypatch):
     monkeypatch.setattr(generate_module, "_call_bedrock", call_bedrock)
 
     result = generate_module._call_configured_provider(
-        "Load a value", "DDL", jurisdiction="IL"
+        "Load a value", "DDL", jurisdiction=state
     )
 
     assert result == MOCK_SQL
@@ -144,20 +145,21 @@ def test_missing_or_invalid_environment_fails_closed(monkeypatch, environment, m
         generate_module._call_configured_provider("Load a value", "DDL")
 
 
-def test_local_inside_kubernetes_fails_closed(monkeypatch):
+@pytest.mark.parametrize("state", ["IL", "MO"])
+def test_local_inside_kubernetes_fails_closed(monkeypatch, state):
     monkeypatch.setenv("ENVIRONMENT", "LOCAL")
     monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
 
     with pytest.raises(EnvironmentError, match="LOCAL is not allowed inside Kubernetes"):
-        generate_module._call_configured_provider("Load a value", "DDL")
+        generate_module._call_configured_provider("Load a value", "DDL", jurisdiction=state)
 
 
-def test_local_mo_fails_closed(monkeypatch):
+def test_local_unsupported_state_fails_closed(monkeypatch):
     monkeypatch.setenv("ENVIRONMENT", "LOCAL")
 
-    with pytest.raises(EnvironmentError, match="supports IL, LA and BASE only, not MO"):
+    with pytest.raises(EnvironmentError, match="LOCAL does not support XX"):
         generate_module._call_configured_provider(
-            "Load a value", "DDL", jurisdiction="MO"
+            "Load a value", "DDL", jurisdiction="XX"
         )
 
 

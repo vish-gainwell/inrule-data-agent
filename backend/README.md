@@ -52,7 +52,7 @@ provider; request jurisdiction selects the Bedrock project where applicable.
 
 | `ENVIRONMENT` | Provider | Jurisdictions | Runtime restriction |
 | --- | --- | --- | --- |
-| `LOCAL` | OpenAI-compatible | IL, LA, BASE | Prohibited in Kubernetes |
+| `LOCAL` | OpenAI-compatible | IL, MO, LA, BASE | Prohibited in Kubernetes |
 | `DEV` | Bedrock | IL, MO, LA, BASE | Deployed environments only |
 | `SIT` | Bedrock | IL, MO, LA, BASE | Deployed environments only |
 | `UAT` | Bedrock | IL, MO, LA, BASE | Deployed environments only |
@@ -60,8 +60,8 @@ provider; request jurisdiction selects the Bedrock project where applicable.
 
 For `LOCAL`, set `OPENAI_API_KEY`. `OPENAI_MODEL`, `OPENAI_BASE_URL` (or the legacy
 `OPENAI_API_BASE`), `OPENAI_TIMEOUT_SECONDS`, and `OPENAI_VERIFY_SSL` may override their
-built-in defaults. LOCAL requests fail closed for MO and whenever
-`KUBERNETES_SERVICE_HOST` indicates Kubernetes. IL, LA and BASE are supported in LOCAL mode.
+built-in defaults. The Data Agent rejects `LOCAL` requests whenever
+`KUBERNETES_SERVICE_HOST` indicates Kubernetes.
 
 For Bedrock environments, set `BEDROCK_PROJECT_IL` for IL requests,
 `BEDROCK_PROJECT_MO` for MO, `BEDROCK_PROJECT_LA` for LA, and
