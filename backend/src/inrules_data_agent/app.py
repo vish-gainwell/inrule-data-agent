@@ -130,31 +130,49 @@ def _with_result_shape(objective: str, result_shape: str | None) -> str:
     return f"{text} {directive}"
 
 
-def _query_task_for_step(step: Step) -> str:
-    """Use an atomic objective without discarding business-fact constraints."""
+def _query_tasks_for_step(step: Step) -> list[tuple[str, str | None]]:
+    """Extract ALL query tasks from a step, one per entity with a data_query_instruction.
 
+    Returns a list of ``(query_task_text, entity_id)`` tuples.  When the upstream
+    analyzer places multiple entities with independent ``data_query_instruction``
+    values, each becomes a separate query task so the Data Agent generates one SQL
+    statement per atomic business fact.
+    """
+    tasks: list[tuple[str, str | None]] = []
     extras = step.model_extra or {}
     entity_resolution = extras.get("entity_resolution")
     if isinstance(entity_resolution, dict):
         entities = entity_resolution.get("entities")
         if isinstance(entities, list):
-            for entity in entities:
+            for idx, entity in enumerate(entities):
                 if isinstance(entity, dict):
                     instruction = entity.get("data_query_instruction")
                     if isinstance(instruction, str) and instruction.strip():
-                        return _query_task_with_constraints(
-                            _with_result_shape(
-                                instruction, step.query_result_shape
+                        tasks.append((
+                            _query_task_with_constraints(
+                                _with_result_shape(instruction, step.query_result_shape),
+                                step.business_meaning,
                             ),
-                            step.business_meaning,
-                        )
-    reason = extras.get("data_query_reason")
-    if isinstance(reason, str) and reason.strip():
-        return _query_task_with_constraints(
-            _with_result_shape(reason, step.query_result_shape),
-            step.business_meaning,
-        )
-    return _with_result_shape(step.business_meaning, step.query_result_shape)
+                            f"entity_{idx}",
+                        ))
+    if not tasks:
+        reason = extras.get("data_query_reason")
+        if isinstance(reason, str) and reason.strip():
+            tasks.append((
+                _query_task_with_constraints(
+                    _with_result_shape(reason, step.query_result_shape),
+                    step.business_meaning,
+                ),
+                None,
+            ))
+        else:
+            tasks.append((_with_result_shape(step.business_meaning, step.query_result_shape), None))
+    return tasks
+
+
+def _query_task_for_step(step: Step) -> str:
+    """Backward-compatible single-task extraction."""
+    return _query_tasks_for_step(step)[0][0]
 
 
 def build_generate_queries_response(request: GenerateQueriesRequest, configuration: dict[str, str] | None = None) -> dict[str, Any]:
@@ -162,10 +180,96 @@ def build_generate_queries_response(request: GenerateQueriesRequest, configurati
         return _build_generate_queries_response(request)
 
 
+def _generate_single_data_query(
+    query_task: str,
+    query_index: int,
+    entity_id: str | None,
+    step: Step,
+    request: GenerateQueriesRequest,
+    draft_mode: bool,
+    reuse_corpus: Any,
+    reuse_corpus_error: str | None,
+) -> dict[str, Any]:
+    """Generate and match one SQL query for a single atomic query task."""
+    extras = step.model_extra or {}
+    criteria = _acceptance_criteria_for_step(step, request.acceptance_criteria)
+    expected_return_fields = extras.get("expected_return_fields")
+    result = generate_query_result_for_step(
+        query_task,
+        description=request.description,
+        acceptance_criteria=criteria,
+        consumer_contract=extras.get("consumer_contract") or extras.get("expression"),
+        expected_return_fields=(
+            expected_return_fields if isinstance(expected_return_fields, list) else None
+        ),
+        draft_mode=draft_mode,
+        jurisdiction=request.jurisdiction,
+    )
+
+    assembled = []
+    reuse_matches = []
+    proposals = []
+    for sql in result["queries"]:
+        if reuse_corpus is not None:
+            reuse_match = find_reuse_match(sql, reuse_corpus, jurisdiction=request.jurisdiction)
+            if reuse_match:
+                reuse_matches.append(reuse_match.as_dict())
+                assembled.append(sql)
+                continue
+        if proposal := propose_new_data_query(sql):
+            proposals.append(proposal.as_dict())
+            assembled.append(sql)
+
+    matched = bool(assembled)
+    if not matched and result["queries"]:
+        result = {
+            **result,
+            "failure_category": "INVALID_QUERY_CONTRACT",
+            "failure_reason": "The SQL could not be delivered with valid query bindings.",
+            "validation_status": None,
+        }
+
+    reuse_decision = (
+        "REUSE_EXISTING_DATAQUERY" if reuse_matches
+        else "REUSE_VALIDATION_UNAVAILABLE" if matched and reuse_corpus_error
+        else "PROPOSE_NEW_DATAQUERY" if matched
+        else "REQUIRED_QUERY_NOT_GENERATED"
+    )
+    selected_contract = reuse_matches[0] if reuse_matches else (
+        proposals[0] if proposals else None
+    )
+    data_query = None
+    if selected_contract:
+        data_query = {
+            "data_query_id": selected_contract.get("data_query_id"),
+            "data_query_name": selected_contract.get("data_query_name"),
+            "query_text": selected_contract["query_text"],
+            "query_params": selected_contract["proposed_query_params"],
+            "return_vals": selected_contract["proposed_return_vals"],
+        }
+        if selected_contract.get("assignment_examples"):
+            data_query["assignment_examples"] = selected_contract["assignment_examples"]
+    return {
+        "query_index": query_index,
+        "entity_id": entity_id,
+        "query_task": query_task,
+        "query_generated": matched,
+        "reuse_decision": reuse_decision,
+        "data_query": data_query,
+        "failure_category": None if matched else result["failure_category"],
+        "failure_reason": None if matched else result["failure_reason"],
+        "validation_status": result.get("validation_status"),
+        "review_warnings": result.get("review_warnings", []),
+        "generation_attempts": result.get("generation_attempts", []),
+        "queries": assembled,
+        "matched": matched,
+    }
+
+
 def _build_generate_queries_response(request: GenerateQueriesRequest) -> dict[str, Any]:
-    step_queries = []
-    unmatched_steps = []
-    inconclusive_steps = []
+    step_queries: list[dict[str, Any]] = []
+    unmatched_steps: list[int] = []
+    inconclusive_steps: list[int] = []
     draft_mode = request.generation_mode.lower() == "draft"
     reuse_corpus = None
     reuse_corpus_error = None
@@ -180,148 +284,113 @@ def _build_generate_queries_response(request: GenerateQueriesRequest) -> dict[st
             continue
 
         extras = step.model_extra or {}
-        query_task = _query_task_for_step(step)
-        edit_id = re.fullmatch(r"(?:EditRule_)?([0-9]+)", request.edit_id.strip(), re.I)
-        if edit_id and re.search(r"\bthis edit\b", query_task, re.I):
-            query_task += f"\nCurrent edit identifier: {edit_id.group(1)}"
+        query_tasks = _query_tasks_for_step(step)
+
+        edit_id_match = re.fullmatch(r"(?:EditRule_)?([0-9]+)", request.edit_id.strip(), re.I)
+        if edit_id_match:
+            query_tasks = [
+                (
+                    qt + f"\nCurrent edit identifier: {edit_id_match.group(1)}"
+                    if re.search(r"\bthis edit\b", qt, re.I) else qt,
+                    eid,
+                )
+                for qt, eid in query_tasks
+            ]
 
         if str(extras.get("data_query_decision", "")).lower() == "inconclusive":
-            result = {
-                "queries": [],
-                "failure_category": "INCONCLUSIVE_INPUT",
-                "failure_reason": "The analyzer marked this data-query decision as inconclusive.",
-            }
             inconclusive_steps.append(step.step_number)
-            assembled = result["queries"]
-            matched = False
             unmatched_steps.append(step.step_number)
-            step_queries.append(
-                {
-                    "step_number": step.step_number,
-                    "business_meaning": step.business_meaning,
-                    "query_result_shape": step.query_result_shape,
+            step_queries.append({
+                "step_number": step.step_number,
+                "business_meaning": step.business_meaning,
+                "query_result_shape": step.query_result_shape,
+                "data_queries": [{
+                    "query_index": 0,
+                    "entity_id": None,
+                    "query_task": query_tasks[0][0] if query_tasks else "",
                     "query_generated": False,
                     "reuse_decision": "REQUIRED_QUERY_NOT_GENERATED",
                     "data_query": None,
-                    "failure_category": result["failure_category"],
-                    "failure_reason": result["failure_reason"],
+                    "failure_category": "INCONCLUSIVE_INPUT",
+                    "failure_reason": "The analyzer marked this data-query decision as inconclusive.",
                     "validation_status": None,
                     "review_warnings": [],
                     "generation_attempts": [],
                     "queries": [],
                     "matched": False,
-                }
-            )
-            continue
-
-        criteria = _acceptance_criteria_for_step(step, request.acceptance_criteria)
-        criteria_text = "\n".join(criteria) if isinstance(criteria, list) else criteria or ""
-        input_result = evaluate_input_data_query(
-            step, query_task, jurisdiction=request.jurisdiction,
-            supporting_context=f"{request.description or ''}\n{criteria_text}",
-        )
-        if input_result is not None:
-            step_queries.append({
-                "step_number": step.step_number,
-                "business_meaning": step.business_meaning,
-                "query_result_shape": step.query_result_shape,
-                "query_generated": True,
-                "reuse_decision": input_result["reuse_decision"],
-                "data_query": input_result["data_query"],
-                "fit_assessment": input_result["fit_assessment"],
-                "failure_category": None,
-                "failure_reason": None,
-                "validation_status": input_result.get("validation_status"),
-                "review_warnings": input_result.get("review_warnings", []),
-                "generation_attempts": [],
-                "queries": input_result["queries"],
-                "matched": True,
+                }],
+                "total_queries": 0,
+                "queries_matched": 0,
+                "all_matched": False,
             })
             continue
 
-        expected_return_fields = extras.get("expected_return_fields")
-        result = generate_query_result_for_step(
-            query_task,
-            description=request.description,
-            acceptance_criteria=criteria,
-            consumer_contract=extras.get("consumer_contract")
-            or extras.get("expression"),
-            expected_return_fields=(
-                expected_return_fields
-                if isinstance(expected_return_fields, list)
-                else None
-            ),
-            draft_mode=draft_mode,
-            jurisdiction=request.jurisdiction,
-        )
+        step_data_queries: list[dict[str, Any]] = []
 
-        assembled = []
-        reuse_matches = []
-        proposals = []
-        for sql in result["queries"]:
-            if reuse_corpus is not None:
-                reuse_match = find_reuse_match(sql, reuse_corpus, jurisdiction=request.jurisdiction)
-                if reuse_match:
-                    reuse_matches.append(reuse_match.as_dict())
-                    assembled.append(sql)
-                    continue
-            if proposal := propose_new_data_query(sql):
-                proposals.append(proposal.as_dict())
-                assembled.append(sql)
+        # For single-query steps, try fit assessment first
+        if len(query_tasks) == 1:
+            query_task, entity_id = query_tasks[0]
+            criteria = _acceptance_criteria_for_step(step, request.acceptance_criteria)
+            criteria_text = "\n".join(criteria) if isinstance(criteria, list) else criteria or ""
+            input_result = evaluate_input_data_query(
+                step, query_task, jurisdiction=request.jurisdiction,
+                supporting_context=f"{request.description or ''}\n{criteria_text}",
+            )
+            if input_result is not None:
+                step_data_queries.append({
+                    "query_index": 0,
+                    "entity_id": entity_id,
+                    "query_task": query_task,
+                    "query_generated": True,
+                    "reuse_decision": input_result["reuse_decision"],
+                    "data_query": input_result["data_query"],
+                    "fit_assessment": input_result["fit_assessment"],
+                    "failure_category": None,
+                    "failure_reason": None,
+                    "validation_status": input_result.get("validation_status"),
+                    "review_warnings": input_result.get("review_warnings", []),
+                    "generation_attempts": [],
+                    "queries": input_result["queries"],
+                    "matched": True,
+                })
+                step_queries.append({
+                    "step_number": step.step_number,
+                    "business_meaning": step.business_meaning,
+                    "query_result_shape": step.query_result_shape,
+                    "data_queries": step_data_queries,
+                    "total_queries": 1,
+                    "queries_matched": 1,
+                    "all_matched": True,
+                })
+                continue
 
-        matched = bool(assembled)
-        if not matched:
+        # Generate each query task independently
+        for idx, (query_task, entity_id) in enumerate(query_tasks):
+            single = _generate_single_data_query(
+                query_task, idx, entity_id, step, request,
+                draft_mode, reuse_corpus, reuse_corpus_error,
+            )
+            step_data_queries.append(single)
+
+        matched_count = sum(1 for dq in step_data_queries if dq.get("matched"))
+        all_matched = matched_count == len(step_data_queries)
+        if not all_matched:
             unmatched_steps.append(step.step_number)
-            if result["queries"]:
-                result = {
-                    **result,
-                    "failure_category": "INVALID_QUERY_CONTRACT",
-                    "failure_reason": "The SQL could not be delivered with valid query bindings.",
-                    "validation_status": None,
-                }
 
-        reuse_decision = (
-            "REUSE_EXISTING_DATAQUERY" if reuse_matches
-            else "REUSE_VALIDATION_UNAVAILABLE" if matched and reuse_corpus_error
-            else "PROPOSE_NEW_DATAQUERY" if matched
-            else "REQUIRED_QUERY_NOT_GENERATED"
-        )
-        selected_contract = reuse_matches[0] if reuse_matches else (
-            proposals[0] if proposals else None
-        )
-        data_query = None
-        if selected_contract:
-            data_query = {
-                "data_query_id": selected_contract.get("data_query_id"),
-                "data_query_name": selected_contract.get("data_query_name"),
-                "query_text": selected_contract["query_text"],
-                "query_params": selected_contract["proposed_query_params"],
-                "return_vals": selected_contract["proposed_return_vals"],
-            }
-            if selected_contract.get("assignment_examples"):
-                data_query["assignment_examples"] = selected_contract["assignment_examples"]
-        step_queries.append(
-            {
-                "step_number": step.step_number,
-                "business_meaning": step.business_meaning,
-                "query_result_shape": step.query_result_shape,
-                "query_generated": matched,
-                "reuse_decision": reuse_decision,
-                "data_query": data_query,
-                "failure_category": None if matched else result["failure_category"],
-                "failure_reason": None if matched else result["failure_reason"],
-                "validation_status": result.get("validation_status"),
-                "review_warnings": result.get("review_warnings", []),
-                "generation_attempts": result.get("generation_attempts", []),
-                "queries": assembled,
-                "matched": matched,
-            }
-        )
+        step_queries.append({
+            "step_number": step.step_number,
+            "business_meaning": step.business_meaning,
+            "query_result_shape": step.query_result_shape,
+            "data_queries": step_data_queries,
+            "total_queries": len(step_data_queries),
+            "queries_matched": matched_count,
+            "all_matched": all_matched,
+        })
+
     return {
         "edit_id": request.edit_id,
         "description": request.description,
         "acceptance_criteria": request.acceptance_criteria,
-        "queries": step_queries,
         "step_queries": step_queries,
         "unmatched_steps": unmatched_steps,
         "inconclusive_steps": inconclusive_steps,
@@ -358,7 +427,6 @@ def build_bulk_generate_queries_response(
                     "edit_id": effective_item.edit_id,
                     "description": effective_item.description,
                     "acceptance_criteria": effective_item.acceptance_criteria,
-                    "queries": [],
                     "step_queries": [],
                     "unmatched_steps": required_steps,
                     "inconclusive_steps": [],
