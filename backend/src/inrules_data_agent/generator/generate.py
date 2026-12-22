@@ -1676,7 +1676,7 @@ def _find_invalid_table_refs(sql: str, ddl_context: str) -> list[str]:
 
     invalid: list[str] = []
     for table in statement.find_all(exp.Table):
-        canonical = _canonical_ast_table(table)
+        canonical = _resolve_ast_table(table, allowed_tables)
         rendered = table.sql(dialect="tsql")
         if (not canonical or canonical not in allowed_tables) and rendered not in invalid:
             invalid.append(rendered)
@@ -1703,6 +1703,20 @@ def _canonical_table_ref(table_ref: str) -> str | None:
     if len(parts) != 3:
         return None
     return ".".join(parts)
+
+
+def _normalize_table_ref(table_ref: str) -> str:
+    return ".".join(
+        part.strip().strip("[]").lower()
+        for part in re.split(r"\s*\.\s*", table_ref.strip())
+        if part.strip()
+    )
+
+
+def _table_ref_matches(table_ref: str, canonical: str) -> bool:
+    """True when a 1-3 part table reference names the given 3-part table."""
+    ref = _normalize_table_ref(table_ref)
+    return canonical == ref or canonical.endswith("." + ref)
 
 
 def _build_lookup_grounding_feedback(issue: str, ddl_context: str) -> str:
@@ -1752,17 +1766,15 @@ def _find_invalid_column_refs(sql: str, ddl_context: str) -> list[str]:
     statement = _parse_generated_select(sql)
     if statement is None:
         return ["unparseable T-SQL"]
-
     aliases: dict[str, str] = {}
     referenced_tables: list[str] = []
     for table in statement.find_all(exp.Table):
-        canonical = _canonical_ast_table(table)
+        canonical = _resolve_ast_table(table, set(catalog))
         if not canonical:
             continue
         referenced_tables.append(canonical)
         aliases[table.name.lower()] = canonical
         aliases[table.alias_or_name.lower()] = canonical
-
     invalid: list[str] = []
     for column in statement.find_all(exp.Column):
         name = column.name.lower()
@@ -2549,13 +2561,14 @@ def _find_required_business_concept_artifacts(
             r"\b(?:same|selected)\b[^.\n]{0,80}\b(?:event|history)?\s*occurrence\b",
             "selected occurrence",
             r"\b(?:ndcindex|previcn|icn|authorizationid)\b|"
-            r"\{\{[^}]*(?:index|occurrence|event|icn|ingredientndc|(?:original|selected|prior)[^}]*claimid)[^}]*\}\}|"
+            r"\{\{[^}]*(?:index|occurrence|event|icn|ingredientndc|:\$\d|(?:original|selected|prior)[^}]*claimid)[^}]*\}\}|"
             r"\bclaimid\b\s+as\s+(?:selected[a-z0-9_]*claimid|"
             r"[a-z_][a-z0-9_]+selected[a-z0-9_]*claimid)\b|"
             r"\[\[[^]]+\]\]",
         ),
     )
-    normalized_sql = sql.lower()
+    # Stored production QueryText may quote runtime placeholders.
+    normalized_sql = _normalize_quoted_runtime_placeholders(sql).lower()
     where_match = re.search(
         r"\bwhere\b(?P<where>.*?)(?:\bgroup\s+by\b|\border\s+by\b|\bhaving\b|$)",
         normalized_sql,
@@ -3982,18 +3995,16 @@ def _find_required_business_concept_artifacts(
     )
     if ncpdp_reject_master_validation:
         table_names = {
-            canonical
-            for match in _SQL_TABLE_RE.finditer(sql)
-            if (canonical := _canonical_table_ref(match.group(1)))
+            _normalize_table_ref(match.group(1)) for match in _SQL_TABLE_RE.finditer(sql)
         }
-        if "hrx.dbo.ncpdp_reject_codes" not in table_names:
+        extra_tables = sorted(
+            table for table in table_names
+            if not _table_ref_matches(table, "hrx.dbo.ncpdp_reject_codes")
+        )
+        if len(extra_tables) == len(table_names):
             artifacts.append(
                 "submitted NCPDP reject validation is missing NCPDP_Reject_Codes"
             )
-        extra_tables = sorted(
-            table for table in table_names
-            if table != "hrx.dbo.ncpdp_reject_codes"
-        )
         if extra_tables:
             artifacts.append(
                 "submitted NCPDP reject validation re-queries transaction/history data: "
@@ -4009,11 +4020,15 @@ def _find_required_business_concept_artifacts(
             artifacts.append(
                 "NCPDP reject master lookup does not return reject_code values"
             )
-        reject_scope = (
+        indexed_reject_scope = (
             r"\breject_code\s*=\s*'?\{\{[^}]*cobotherpayments:\$0\.otherpayerrejectcds:\$1"
             r"\.otherpayerrejectcd_472_6e\}\}"
+        )
+        reject_scope = (
+            indexed_reject_scope
             if is_indexed_payer_reject_step(business_meaning)
-            else r"\breject_code\s+in\s*\(\s*\[\[[^]]*submitted[^]]*reject[^]]*codes?[^]]*\]\]\s*\)"
+            else indexed_reject_scope + "|"
+            r"\breject_code\s+in\s*\(\s*\[\[[^]]*submitted[^]]*reject[^]]*codes?[^]]*\]\]\s*\)"
         )
         if not re.search(reject_scope, normalized_sql):
             artifacts.append(
@@ -4041,13 +4056,11 @@ def _find_required_business_concept_artifacts(
     ))
     if reject_code_list:
         table_names = {
-            canonical
-            for match in _SQL_TABLE_RE.finditer(sql)
-            if (canonical := _canonical_table_ref(match.group(1)))
+            _normalize_table_ref(match.group(1)) for match in _SQL_TABLE_RE.finditer(sql)
         }
         extra_tables = sorted(
             table for table in table_names
-            if table != "hrx.dbo.ndcparameters"
+            if not _table_ref_matches(table, "hrx.dbo.ndcparameters")
         )
         if extra_tables:
             artifacts.append(
@@ -4133,7 +4146,7 @@ def _find_required_business_concept_artifacts(
     if same_candidate_eo:
         eo_sources = [
             match for match in _SQL_TABLE_RE.finditer(sql)
-            if _canonical_table_ref(match.group(1)) == "inmemory.dbo.eo_history"
+            if _table_ref_matches(match.group(1), "inmemory.dbo.eo_history")
         ]
         missing_eo_scope = []
         eo_scope_patterns = (
@@ -4437,6 +4450,16 @@ def _canonical_ast_table(table: exp.Table) -> str | None:
     return ".".join(parts)
 
 
+def _resolve_ast_table(table: exp.Table, ddl_tables: set[str]) -> str | None:
+    """Return the 3-part name; a partial name must match exactly one DDL table."""
+    canonical = _canonical_ast_table(table)
+    if canonical:
+        return canonical
+    suffix = "." + ".".join(str(part).strip("[]").lower() for part in (table.db, table.name) if part)
+    matches = [name for name in ddl_tables if name.endswith(suffix)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _table_has_nolock(table: exp.Table) -> bool:
     return any(
         isinstance(item, exp.Var) and item.name.upper() == "NOLOCK"
@@ -4446,10 +4469,11 @@ def _table_has_nolock(table: exp.Table) -> bool:
 
 
 def _table_source(table: exp.Table, ddl_context: str) -> str:
-    canonical = _canonical_ast_table(table)
+    ddl_tables = _extract_ddl_table_names(ddl_context)
+    canonical = _resolve_ast_table(table, ddl_tables)
     if canonical and canonical.startswith("inmemory."):
         return "INMEMORY"
-    if canonical in _extract_ddl_table_names(ddl_context):
+    if canonical in ddl_tables:
         return "PHYSICAL"
     return "UNKNOWN"
 
@@ -4778,8 +4802,9 @@ def _find_invalid_sql_artifacts(
     if nested_selects:
         artifacts.extend(_find_ungrounded_subqueries(statement))
 
+    ddl_tables = _extract_ddl_table_names(ddl_context)
     unique_tables = {
-        canonical for table in tables if (canonical := _canonical_ast_table(table))
+        canonical for table in tables if (canonical := _resolve_ast_table(table, ddl_tables))
     }
     if len(unique_tables) > 1:
         outer_tables = [
