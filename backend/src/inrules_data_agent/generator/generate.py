@@ -439,6 +439,10 @@ _SQL_TABLE_RE = re.compile(
     r"(?:\s*\.\s*(?:\[[^\]]+\]|[A-Za-z_][\w$#]*)){0,2})",
     re.IGNORECASE,
 )
+# NDCParameters names with one row each that is effective for any date of service.
+# Verified 2026-12-23: DEA_Days_0/2/3/4/5 each have one row, EFFDATE 2020-01-01
+# through ENDDATE 2078-12-31, so lookups by name alone need no EFFDATE/ENDDATE window.
+_UNDATED_NDC_PARAMETER_RE = re.compile(r"\bDEA_Days_", re.IGNORECASE)
 _IMPOSSIBLE_PREDICATE_RE = re.compile(
     r"\b(?:ON|WHERE|AND|OR)\s+1\s*=\s*[01]\b",
     re.IGNORECASE,
@@ -2568,7 +2572,8 @@ def _find_required_business_concept_artifacts(
         ),
     )
     # Stored production QueryText may quote runtime placeholders.
-    normalized_sql = _normalize_quoted_runtime_placeholders(sql).lower()
+    unquoted_sql = _normalize_quoted_runtime_placeholders(sql)
+    normalized_sql = unquoted_sql.lower()
     where_match = re.search(
         r"\bwhere\b(?P<where>.*?)(?:\bgroup\s+by\b|\border\s+by\b|\bhaving\b|$)",
         normalized_sql,
@@ -3429,10 +3434,25 @@ def _find_required_business_concept_artifacts(
                 "by resolved MemberId"
             )
 
+    sql_table_refs = [match.group(1) for match in _SQL_TABLE_RE.finditer(sql)]
+    configuration_list_only = bool(sql_table_refs) and all(
+        _table_ref_matches(ref, "hrx.dbo.ndcparameters") for ref in sql_table_refs
+    )
+    value_set_result = bool(
+        re.search(r"\brequired result shape:\s*value_set\b", business_meaning, re.IGNORECASE)
+    )
+    projection_match = re.search(
+        r"\bselect\b(?P<projection>.*?)\bfrom\b", normalized_sql, re.IGNORECASE | re.DOTALL
+    )
+    projection_sql = projection_match.group("projection") if projection_match else ""
+
     for requirement_pattern, label, sql_pattern in requirements:
         if not re.search(requirement_pattern, business_meaning, re.IGNORECASE):
             continue
 
+        if label == "provider scope" and configuration_list_only:
+            # A configuration list has no provider column; the rule compares downstream.
+            continue
         if uses_historical_tcns and label in {"form type", "reversal status"}:
             # The collection-contract validator reports these together with the
             # other required history guarantees, avoiding partial or duplicate errors.
@@ -3448,6 +3468,11 @@ def _find_required_business_concept_artifacts(
                 is_prescriber_npi_runtime(name)
                 for name in re.findall(r"\{\{([^}]+)\}\}", where_sql)
             )
+        if label == "provider scope" and not has_concept and value_set_result:
+            # Returning the provider set lets downstream logic test the current provider.
+            has_concept = bool(re.search(
+                r"\b(?:provid|providerid|provider_npi|pharmacynpi)\b", projection_sql
+            ))
         consumer_owns_concept = bool(
             consumer_contract
             and label in {"quantity", "days supply"}
@@ -3845,7 +3870,7 @@ def _find_required_business_concept_artifacts(
         and re.search(r"\b(?:current|incoming|submitted)\b", business_meaning, re.IGNORECASE)
     )
     if drug_override_exclusion:
-        exclusion_sql = re.sub(r"[\[\]]", "", sql)
+        exclusion_sql = re.sub(r"[\[\]]", "", unquoted_sql)
         match_patterns = (
             (
                 "NDCKey",
@@ -3863,9 +3888,19 @@ def _find_required_business_concept_artifacts(
                 r"\{\{[^}]*(?:hic3|therapeuticclass)[^}]*\}\}",
             ),
         )
+        # When the meaning names specific drug identifiers, require only those.
+        named_patterns = {
+            "NDCKey": r"\bndc(?:key)?\b",
+            "GCN_SeqNo": r"\bgcn",
+            "HIC3": r"\bhic3\b|\btherapeutic\s+class\b",
+        }
+        named = [
+            (label, pattern) for label, pattern in match_patterns
+            if re.search(named_patterns[label], business_meaning, re.IGNORECASE)
+        ]
         identifier_matches = [
             (label, re.search(pattern, exclusion_sql, re.IGNORECASE))
-            for label, pattern in match_patterns
+            for label, pattern in (named or match_patterns)
         ]
         missing_identifiers = [
             label for label, match in identifier_matches if match is None
@@ -3883,7 +3918,7 @@ def _find_required_business_concept_artifacts(
             alternatives_sql = exclusion_sql[
                 ordered_matches[0].start():ordered_matches[-1].end()
             ]
-            if len(re.findall(r"\bOR\b", alternatives_sql, re.IGNORECASE)) < 2:
+            if len(re.findall(r"\bOR\b", alternatives_sql, re.IGNORECASE)) < len(identifier_matches) - 1:
                 artifacts.append(
                     "DrugOverrides exclusion identifiers are not combined as NDC/GCN/HIC3 alternatives"
                 )
@@ -3911,7 +3946,7 @@ def _find_required_business_concept_artifacts(
         and re.search(r"\boverride\b", business_meaning, re.IGNORECASE)
     )
     if active_drug_override_lookup:
-        override_sql = re.sub(r"[\[\]]", "", sql)
+        override_sql = re.sub(r"[\[\]]", "", unquoted_sql)
         dos = r"\{\{[^}]*dateofservice[^}]*\}\}"
         override_window = (
             rf"(?:{dos}\s+BETWEEN\s+(?:[a-z_][a-z0-9_]*\.)?effdate\s+AND\s+"
@@ -3936,7 +3971,7 @@ def _find_required_business_concept_artifacts(
         )
     )
     if date_sensitive_parameter:
-        effective_sql = re.sub(r"[\[\]]", "", sql)
+        effective_sql = re.sub(r"[\[\]]", "", unquoted_sql)
         runtime_date = (
             r"(?:\{\{[^}]*(?:date|timestamp)[^}]*\}\}|"
             r"CONVERT\s*\(\s*date\s*,\s*GETDATE\s*\(\s*\)\s*\)|"
@@ -3957,10 +3992,26 @@ def _find_required_business_concept_artifacts(
             rf"{start_bound}\s*<=\s*{runtime_date}\s+AND\s+"
             rf"{end_bound}\s*>=\s*{runtime_date})"
         )
+        # A runtime-built name (placeholder) counts only when the task names the parameters.
+        name_filters = [
+            "".join(match) for match in re.findall(
+                r"\bparameter_name\s*=\s*(?:'([^']*)'|(\{\{[^}]*\}\}))",
+                re.sub(r"[\[\]]", "", sql),
+                re.IGNORECASE,
+            )
+        ]
+        undated_parameter = configuration_list_only and bool(name_filters) and all(
+            _UNDATED_NDC_PARAMETER_RE.match(name)
+            or (
+                re.fullmatch(r"\{\{[^}]*\}\}", name)
+                and _UNDATED_NDC_PARAMETER_RE.search(business_meaning)
+            )
+            for name in name_filters
+        )
         parameter_aliases = aliases_by_table.get("ndcparameters", set())
-        if not has_dos_window(parameter_aliases, {"effdate"}, {"enddate"}) and not re.search(
-            effective_window, effective_sql, re.IGNORECASE
-        ):
+        if not undated_parameter and not has_dos_window(
+            parameter_aliases, {"effdate"}, {"enddate"}
+        ) and not re.search(effective_window, effective_sql, re.IGNORECASE):
             artifacts.append(
                 "date-sensitive NDCParameters lookup is missing its EFFDATE/ENDDATE evaluation window"
             )
@@ -4177,7 +4228,7 @@ def _find_required_business_concept_artifacts(
                 r"\bit_cnt\b\s*>\s*0\b",
             ),
         )
-        eo_sql = re.sub(r"[\[\]]", "", sql)
+        eo_sql = re.sub(r"[\[\]]", "", unquoted_sql)
         for label, pattern in eo_scope_patterns:
             if not re.search(pattern, eo_sql, re.IGNORECASE):
                 missing_eo_scope.append(label)
@@ -4276,6 +4327,18 @@ def _find_deterministic_selection_artifacts(
     aggregate_query = bool(
         re.search(r"\b(?:COUNT|SUM|MIN|MAX|AVG)\s*\(", sql, re.IGNORECASE)
     )
+    # "Oldest allowed date"/"allowed oldest-script age" name a computed limit,
+    # and "first matching" means any match; neither selects an ordered row.
+    business_meaning = re.sub(
+        r"\b(?:earliest|oldest|latest|newest|most\s+recent)\s+"
+        r"(?:allowed|allowable|permitted|acceptable|possible)\b|"
+        r"\b(?:allowed|allowable|permitted|acceptable|maximum)\s+"
+        r"(?:earliest|oldest|latest|newest)\b|"
+        r"\bfirst\s+match(?:ing|ed)?\b",
+        " ",
+        business_meaning,
+        flags=re.IGNORECASE,
+    )
     ascending_selection = bool(re.search(
         r"\b(?:earliest|oldest)\b|"
         r"\b(?:initial|first)\b[^.\n]{0,80}"
@@ -4351,6 +4414,13 @@ def _find_deterministic_selection_artifacts(
 
 
 def _find_output_shape_artifacts(sql: str, business_meaning: str) -> list[str]:
+    # The analyzer's generic retrieval instruction does not request a specific shape.
+    business_meaning = re.sub(
+        r"\breturn only the required external value or values\b",
+        " ",
+        business_meaning,
+        flags=re.IGNORECASE,
+    )
     asks_for_values = re.search(
         r"\breturn(?:s|ing)?\b[^.\n]{0,160}\b(?:values?|identifiers?|codes?|"
         r"columns?|records?|details?|rate-code\s+values?|indicator-code\s+values?|"

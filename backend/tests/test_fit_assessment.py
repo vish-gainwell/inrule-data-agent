@@ -104,7 +104,8 @@ def test_evaluate_bypasses_fit_for_unbound_output_template():
     assess.assert_not_called()
 
 
-def test_evaluate_preserves_procedure_fit_assessment():
+def test_evaluate_skips_procedure_input_without_fit_assessment():
+    # Fit validation always rejects a procedure call (no DDL), so the model calls are skipped.
     sql = "EXECUTE HRX.dbo.CheckApprovedHistory @MemberId = '{{:MemberId}}'"
     step = Step(
         step_number=1,
@@ -112,9 +113,9 @@ def test_evaluate_preserves_procedure_fit_assessment():
         requires_data_query=True,
         input_data_query={"query_text": sql},
     )
-    with patch("inrules_data_agent.fit_assessment.assess_fit", return_value=None) as assess:
+    with patch("inrules_data_agent.fit_assessment.assess_fit") as assess:
         assert evaluate_input_data_query(step, step.business_meaning) is None
-    assess.assert_called_once_with(step.business_meaning, sql, "IL")
+    assess.assert_not_called()
 
 
 def test_assess_fit_returns_fit_verdict():

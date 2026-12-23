@@ -9,9 +9,11 @@ import pytest
 
 from inrules_data_agent.fit_assessment import _validate_fit_sql
 from inrules_data_agent.generator.generate import (
+    _find_deterministic_selection_artifacts,
     _find_invalid_column_refs,
     _find_invalid_sql_artifacts,
     _find_invalid_table_refs,
+    _find_output_shape_artifacts,
     _find_required_business_concept_artifacts,
 )
 
@@ -35,6 +37,28 @@ CREATE TABLE [InMemory].[dbo].[DRUG] (
 );
 CREATE TABLE [HRX].[dbo].[member] ([memid] varchar(20) NULL);
 CREATE TABLE [plandata_rx_production].[dbo].[member] ([memid] varchar(20) NULL);
+CREATE TABLE [plandata_rx_production].[dbo].[MemberLockIn] (
+    [MemId] varchar(20) NULL,
+    [LockInTypeId] int NULL,
+    [provid] varchar(20) NULL,
+    [effdate] datetime NULL,
+    [termdate] datetime NULL
+);
+CREATE TABLE [HRX].[dbo].[DrugOverrides] (
+    [Type] varchar(50) NULL,
+    [NDCKey] varchar(11) NULL,
+    [GCN_SeqNo] varchar(10) NULL,
+    [HIC3] varchar(5) NULL,
+    [EffDate] datetime NULL,
+    [TermDate] datetime NULL
+);
+CREATE TABLE [HRX].[dbo].[NDCParameters] (
+    [PARAM_ID] numeric(16,0) NOT NULL,
+    [PARAMETER_NAME] nvarchar(50) NOT NULL,
+    [PARAMETER_VALUE] nvarchar(100) NOT NULL,
+    [EFFDATE] datetime NULL,
+    [ENDDATE] datetime NULL
+);
 """
 
 NCPDP_MEANING = (
@@ -59,6 +83,112 @@ EDIT_7046_SQL = (
     "OtherPayerRejectCds:$1.otherPayerRejectCd_472_6E}}')  "
     "and ('{{DateOfService}}' between effdate and termdate)"
 )
+# Edit 7146 step 2: "oldest allowed date" is a computed cutoff, not a row selection.
+EDIT_7146_MEANING = (
+    "For the current compound ingredient selected by the compound-ingredient loop, the claim "
+    "Date Prescription Written is older than the oldest allowed prescription-written date. "
+    "The oldest allowed date is ClaimRequest.DateOfService minus the ingredient allowed "
+    "script-age days."
+)
+EDIT_7146_SQL = (
+    "select parameter_value from NDCParameters (nolock) "
+    "where parameter_name = '{{CompoundDeaTag_:$$0}}'"
+)
+
+
+def data_agent_task(objective: str, constraints: str) -> str:
+    """Mirror the Data Agent query task built from analyzer instruction and meaning."""
+    return (
+        f"ATOMIC DATA RETRIEVAL OBJECTIVE:\n{objective}\n\n"
+        f"CURRENT BUSINESS FACT CONSTRAINTS AND REQUESTED OUTPUT:\n{constraints}"
+    )
+
+
+def generic_objective(result: str, shape: str) -> str:
+    return (
+        f"Locate the approved external source for {result}. Return only the required "
+        "external value or values; do not evaluate the final business condition. "
+        f"Required result shape: {shape}."
+    )
+
+
+# Edit 7121 / 7242 production DataQueries expanded with their stored QueryParams.
+LOCKIN_COUNT_SQL = (
+    "select count(*) from MemberLockIn (nolock) where MemId = '{{MemberId}}' and "
+    "LockInTypeId = '1' and ('{{DateOfService}}' between effdate and termdate)"
+)
+LOCKIN_COUNT_TASK = data_agent_task(
+    generic_objective("MemberLockinProviderIdCount", "count"),
+    "The current member has at least one active MemberLockIn record with LockInTypeId = 1 "
+    "for the claim date of service.",
+)
+LOCKIN_PROVIDERS_SQL = LOCKIN_COUNT_SQL.replace("count(*)", "provid")
+LOCKIN_PROVIDERS_TASK = data_agent_task(
+    generic_objective("DataQuery_MemberLockinProviderId", "value_set"),
+    "The current claim provider is not one of the member's active lock-in providers for "
+    "LockInTypeId = 1 on the claim date of service.",
+)
+EXCLUSION_SQL = (
+    "select count(*) from drugoverrides (nolock) where type = '7121_Exclusion_List' and "
+    "(ndckey = '{{ClaimTransaction.Ndc}}' or GCN_SeqNo = '{{ClaimRequest.DrugRequested.GCNSeqNo.Code}}' "
+    "or HIC3 = '{{ClaimRequest.DrugRequested.HIC3.Code}}') and "
+    "'{{DateOfService}}' between effdate and termdate"
+)
+EXCLUSION_TASK = data_agent_task(
+    generic_objective("7121Exclusion", "count"),
+    "No active DrugOverrides exclusion exists for this claim date of service where "
+    "Type = '7121_Exclusion_List' and the current drug matches by NDC, GCN sequence number, or HIC3.",
+)
+PRESCRIBER_TYPES_SQL = (
+    "select parameter_value from NDCParameters (nolock) where parameter_name = 'PrescriberTypes' "
+    "and '{{DateOfService}}' between EffDate and EndDate"
+)
+PRESCRIBER_TYPES_TASK = data_agent_task(
+    'Retrieve the string set of NDCParameters.parameter_value values from HRX.dbo.NDCParameters '
+    'where parameter_name = "PrescriberTypes" and ClaimRequest.DateOfService is within the '
+    "parameter effective/end date range. Required result shape: value_set.",
+    "The current prescriber's provider type code is not in the configured valid prescriber "
+    'type list from NDCParameters parameter_name = "PrescriberTypes" for the claim date of service.',
+)
+REBATE_EXCLUSION_SQL = (
+    "select OverrideID from DrugOverrides (nolock) where (NDCKey = '{{ClaimTransaction.Ndc}}' "
+    "or GCN_SeqNo = '{{ClaimRequest.DrugRequested.GCNSeqNo.Code}}') and [Type] like '%Rebate%' "
+    "and '{{DateOfService}}' between EffDate and TermDate"
+)
+REBATE_EXCLUSION_TASK = data_agent_task(
+    generic_objective("NdcRebateExcluded", "scalar"),
+    "No active DrugOverrides rebate exclusion exists for the current NDC or current GCN "
+    "sequence number on the claim date of service.",
+)
+PHARMACIST_OVERRIDE_SQL = (
+    "select OverrideID from DrugOverrides (nolock) where NDCKey = '{{ClaimTransaction.Ndc}}' "
+    "and [Type] = 'Pharmacists_drugs' and EffDate <= '{{DateOfService}}' "
+    "and TermDate >= '{{DateOfService}}'"
+)
+PHARMACIST_OVERRIDE_TASK = (
+    "Retrieve the first matching OverrideID as a string result named NdcPharmacistExcluded "
+    "from DrugOverrides where NDCKey equals ClaimRequest.DrugRequested.NDC.Code. "
+    "Return an empty string when no record matches."
+)
+DEA_DAYS_SQL = "select parameter_value from ndcparameters (nolock) where parameter_name = 'DEA_Days_{{NdcDea}}'"
+DEA_DAYS_TASK = (
+    "The claim's Date Prescription Written is older than the oldest allowed prescription-written "
+    "date, calculated from ClaimRequest.DateOfService minus the allowed oldest-script age in days."
+)
+EDIT_7146_TASK = data_agent_task(
+    "Use the existing indexed data-query contract for result OldestCompoundScriptAgeDeaInDays, "
+    "existing query NdcparametersByParameter_name_91, for the current compound ingredient index. "
+    "Return the integer NDCParameters parameter_value for the appropriate DEA_DAYS_0, DEA_DAYS_2, "
+    "DEA_DAYS_3, DEA_DAYS_4, or DEA_DAYS_5 parameter determined from the current compound "
+    "ingredient DEA/state-schedule classification. Required result shape: scalar.",
+    EDIT_7146_MEANING,
+)
+DEA_DAYS_PARAMETER_TASK = (
+    "Return the configured DEA days parameter used to compare the Date Prescription Written. "
+    "Required result shape: scalar."
+)
+WINDOW_MISSING = ["date-sensitive NDCParameters lookup is missing its EFFDATE/ENDDATE evaluation window"]
+PROVIDER_SCOPE_MISSING = ["required business concept 'provider scope' is absent from the SQL"]
 UNPARSEABLE_TABLES = ["unparseable or multiple-statement T-SQL"]
 UNPARSEABLE = ["unparseable T-SQL"]
 
@@ -69,6 +199,8 @@ def run_validators(sql: str, meaning: str = "", ddl: str = DDL) -> dict[str, obj
         "columns": _find_invalid_column_refs(sql, ddl),
         "artifacts": _find_invalid_sql_artifacts(sql, ddl, meaning),
         "concepts": _find_required_business_concept_artifacts(sql, meaning),
+        "selection": _find_deterministic_selection_artifacts(sql, meaning, ddl),
+        "shape": _find_output_shape_artifacts(sql, meaning),
         "fit": _validate_fit_sql(sql, meaning, ddl),
     }
 
@@ -177,6 +309,120 @@ CASES = [
          EDIT_7046_SQL.replace("COBOtherPayments:$0", "COBOtherPayments:$2"),
          EDIT_7046_MEANING,
          expected={"concepts": ["NCPDP reject master lookup is not scoped to submitted reject codes"]}),
+
+    # Row-selection wording: computed limits are not row selections; real selections still are.
+    Case("edit_7146_oldest_allowed_cutoff", EDIT_7146_SQL, EDIT_7146_MEANING,
+         expected={"selection": []}),
+    Case("latest_permitted_fill_date_cutoff",
+         "SELECT c.claimid FROM claim c WITH (NOLOCK) WHERE c.memid = {{MemberId}}",
+         "Return the claim when the fill date is after the latest permitted fill date.",
+         expected={"selection": []}),
+    Case("oldest_claim_still_requires_top_one",
+         "SELECT c.claimid FROM claim c WITH (NOLOCK) WHERE c.memid = {{MemberId}}",
+         "Return the claim ID of the oldest paid claim for the member.",
+         expected={"selection": ["business-defined scalar row selection must use TOP (1)"]}),
+    Case("cutoff_and_real_selection_together",
+         "SELECT c.claimid FROM claim c WITH (NOLOCK) WHERE c.memid = {{MemberId}}",
+         "Return the earliest claim whose fill date is on or after the earliest allowed fill date.",
+         expected={"selection": ["business-defined scalar row selection must use TOP (1)"]}),
+    Case("most_recent_claim_still_requires_top_one",
+         "SELECT c.claimid FROM claim c WITH (NOLOCK) WHERE c.memid = {{MemberId}}",
+         "Return the most recent claim for the member.",
+         expected={"selection": ["business-defined scalar row selection must use TOP (1)"]}),
+    Case("edit_7214_allowed_oldest_script_age", DEA_DAYS_SQL, DEA_DAYS_TASK,
+         expected={"selection": []}),
+    Case("edit_7091_first_matching_is_any_match", PHARMACIST_OVERRIDE_SQL, PHARMACIST_OVERRIDE_TASK,
+         expected={"selection": []}),
+    Case("first_fill_still_requires_top_one",
+         "SELECT c.claimid FROM claim c WITH (NOLOCK) WHERE c.memid = {{MemberId}}",
+         "Return the claim ID of the first fill for the member's prescription.",
+         expected={"selection": ["business-defined scalar row selection must use TOP (1)"]}),
+
+    # DEA_Days_ names have one row effective for every date; other parameters still need a window.
+    Case("edit_7146_runtime_dea_days_name", EDIT_7146_SQL, EDIT_7146_TASK,
+         expected={"concepts": [], "fit": ("VALIDATED", [])}),
+    Case("edit_7214_dea_days_literal_name", DEA_DAYS_SQL, DEA_DAYS_PARAMETER_TASK,
+         expected={"concepts": [], "fit": ("VALIDATED", [])}),
+    Case("runtime_name_without_dea_days_still_needs_window", EDIT_7146_SQL,
+         EDIT_7146_TASK.replace("DEA_DAYS_", "MAX_DAYS_"),
+         expected={"concepts": WINDOW_MISSING}),
+    Case("other_parameter_still_needs_window",
+         "select parameter_value from NDCParameters (nolock) where parameter_name = 'Default_MaxRefills'",
+         DEA_DAYS_PARAMETER_TASK,
+         expected={"concepts": WINDOW_MISSING}),
+    Case("dea_days_with_other_parameter_still_needs_window",
+         "select parameter_value from NDCParameters (nolock) "
+         "where parameter_name = 'DEA_Days_2' or parameter_name = 'Default_MaxRefills'",
+         DEA_DAYS_PARAMETER_TASK,
+         expected={"concepts": WINDOW_MISSING}),
+    Case("dea_days_joined_to_claim_still_needs_window",
+         "select p.parameter_value from NDCParameters p (nolock) join claim c (nolock) "
+         "on c.claimid = p.param_id where p.parameter_name = 'DEA_Days_2'",
+         DEA_DAYS_PARAMETER_TASK,
+         expected={"concepts": WINDOW_MISSING}),
+
+    # Generic analyzer instruction is shape-neutral; explicit value requests still flag COUNT.
+    Case("edit_7121_lockin_count", LOCKIN_COUNT_SQL, LOCKIN_COUNT_TASK,
+         expected={"shape": [], "concepts": [], "fit": ("VALIDATED", [])}),
+    Case("explicit_value_request_rejects_count", LOCKIN_COUNT_SQL,
+         "Return the lock-in provider ID values for the current member.",
+         expected={"shape": ["COUNT(*) output does not match requested values/identifiers/records"]}),
+
+    # Provider scope: a returned provider set satisfies it only for value_set results.
+    Case("edit_7121_lockin_provider_set", LOCKIN_PROVIDERS_SQL, LOCKIN_PROVIDERS_TASK,
+         expected={"concepts": [], "fit": ("VALIDATED", [])}),
+    Case("provider_set_requires_value_set_shape", LOCKIN_PROVIDERS_SQL,
+         LOCKIN_PROVIDERS_TASK.replace("value_set", "scalar"),
+         expected={"concepts": PROVIDER_SCOPE_MISSING}),
+    Case("value_set_without_provider_column",
+         LOCKIN_PROVIDERS_SQL.replace("select provid", "select MemId"), LOCKIN_PROVIDERS_TASK,
+         expected={"concepts": PROVIDER_SCOPE_MISSING}),
+
+    # Provider scope: skipped only when the query reads nothing but the configuration table.
+    Case("edit_7242_prescriber_type_list", PRESCRIBER_TYPES_SQL, PRESCRIBER_TYPES_TASK,
+         expected={"concepts": [], "fit": ("VALIDATED", [])}),
+    Case("configuration_join_still_requires_provider_scope",
+         "select p.parameter_value from NDCParameters p (nolock) join claim c (nolock) "
+         "on c.claimid = p.parameter_name where '{{DateOfService}}' between p.EffDate and p.EndDate",
+         PRESCRIBER_TYPES_TASK,
+         expected={"concepts": PROVIDER_SCOPE_MISSING}),
+
+    # DrugOverrides exclusion with quoted placeholders; missing parts still fail.
+    Case("edit_7121_drug_exclusion", EXCLUSION_SQL, EXCLUSION_TASK,
+         expected={"concepts": [], "shape": [], "fit": ("VALIDATED", [])}),
+    Case("exclusion_missing_hic3",
+         EXCLUSION_SQL.replace(" or HIC3 = '{{ClaimRequest.DrugRequested.HIC3.Code}}'", ""),
+         EXCLUSION_TASK,
+         expected={"concepts": [
+             "DrugOverrides lookup is missing matching-runtime alternatives: HIC3",
+             "DrugOverrides exclusion lookup is missing current-drug alternatives: HIC3",
+         ]}),
+    Case("exclusion_missing_date_window",
+         EXCLUSION_SQL.replace(" and '{{DateOfService}}' between effdate and termdate", ""),
+         EXCLUSION_TASK,
+         expected={"concepts": [
+             "DrugOverrides exclusion lookup is missing its DateOfService EffDate/TermDate window"
+         ]}),
+    # Only the identifiers the meaning names are required; unnamed means all three.
+    Case("edit_7104_rebate_exclusion_ndc_or_gcn", REBATE_EXCLUSION_SQL, REBATE_EXCLUSION_TASK,
+         expected={"concepts": []}),
+    Case("named_ndc_or_gcn_still_requires_gcn",
+         REBATE_EXCLUSION_SQL.replace(
+             " or GCN_SeqNo = '{{ClaimRequest.DrugRequested.GCNSeqNo.Code}}'", ""),
+         REBATE_EXCLUSION_TASK,
+         expected={"concepts": [
+             "required business concept 'GCN' is absent from the SQL",
+             "DrugOverrides exclusion lookup is missing current-drug alternatives: GCN_SeqNo"]}),
+    Case("named_ndc_or_gcn_requires_or",
+         REBATE_EXCLUSION_SQL.replace(") and [Type]", " and [Type]").replace(" or GCN", ") and GCN"),
+         REBATE_EXCLUSION_TASK,
+         expected={"concepts": [
+             "DrugOverrides exclusion identifiers are not combined as NDC/GCN/HIC3 alternatives"]}),
+    Case("unnamed_identifiers_require_all_three", REBATE_EXCLUSION_SQL,
+         data_agent_task(generic_objective("RebateExcluded", "scalar"),
+                         "No active DrugOverrides rebate exclusion exists for the current drug."),
+         expected={"concepts": [
+             "DrugOverrides exclusion lookup is missing current-drug alternatives: HIC3"]}),
 ]
 
 

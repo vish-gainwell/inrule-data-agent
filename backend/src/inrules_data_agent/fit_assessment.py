@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 from openai import OpenAI
+from sqlglot import exp
 from openai.providers import bedrock
 
 from .generator.generate import (
@@ -218,7 +219,9 @@ def evaluate_input_data_query(
         fields if isinstance(fields, list) else None,
         extras.get("consumer_contract") or extras.get("expression"),
     )
-    if _parse_generated_select(sql) is None or lookup_grounding_issue(
+    parsed = _parse_generated_select(sql)
+    # A procedure call has no DDL to validate against, so it can never be reused.
+    if parsed is None or isinstance(parsed, exp.Execute) or lookup_grounding_issue(
         sql, business_meaning, return_fields, supporting_context=supporting_context,
     ):
         return None
