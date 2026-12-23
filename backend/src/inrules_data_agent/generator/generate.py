@@ -439,6 +439,10 @@ _SQL_TABLE_RE = re.compile(
     r"(?:\s*\.\s*(?:\[[^\]]+\]|[A-Za-z_][\w$#]*)){0,2})",
     re.IGNORECASE,
 )
+# NDCParameters names with one row each that is effective for any date of service.
+# Verified 2026-12-23: DEA_Days_0/2/3/4/5 each have one row, EFFDATE 2020-01-01
+# through ENDDATE 2078-12-31, so lookups by name alone need no EFFDATE/ENDDATE window.
+_UNDATED_NDC_PARAMETER_RE = re.compile(r"\bDEA_Days_", re.IGNORECASE)
 _IMPOSSIBLE_PREDICATE_RE = re.compile(
     r"\b(?:ON|WHERE|AND|OR)\s+1\s*=\s*[01]\b",
     re.IGNORECASE,
@@ -1676,7 +1680,7 @@ def _find_invalid_table_refs(sql: str, ddl_context: str) -> list[str]:
 
     invalid: list[str] = []
     for table in statement.find_all(exp.Table):
-        canonical = _canonical_ast_table(table)
+        canonical = _resolve_ast_table(table, allowed_tables)
         rendered = table.sql(dialect="tsql")
         if (not canonical or canonical not in allowed_tables) and rendered not in invalid:
             invalid.append(rendered)
@@ -1703,6 +1707,20 @@ def _canonical_table_ref(table_ref: str) -> str | None:
     if len(parts) != 3:
         return None
     return ".".join(parts)
+
+
+def _normalize_table_ref(table_ref: str) -> str:
+    return ".".join(
+        part.strip().strip("[]").lower()
+        for part in re.split(r"\s*\.\s*", table_ref.strip())
+        if part.strip()
+    )
+
+
+def _table_ref_matches(table_ref: str, canonical: str) -> bool:
+    """True when a 1-3 part table reference names the given 3-part table."""
+    ref = _normalize_table_ref(table_ref)
+    return canonical == ref or canonical.endswith("." + ref)
 
 
 def _build_lookup_grounding_feedback(issue: str, ddl_context: str) -> str:
@@ -1752,17 +1770,15 @@ def _find_invalid_column_refs(sql: str, ddl_context: str) -> list[str]:
     statement = _parse_generated_select(sql)
     if statement is None:
         return ["unparseable T-SQL"]
-
     aliases: dict[str, str] = {}
     referenced_tables: list[str] = []
     for table in statement.find_all(exp.Table):
-        canonical = _canonical_ast_table(table)
+        canonical = _resolve_ast_table(table, set(catalog))
         if not canonical:
             continue
         referenced_tables.append(canonical)
         aliases[table.name.lower()] = canonical
         aliases[table.alias_or_name.lower()] = canonical
-
     invalid: list[str] = []
     for column in statement.find_all(exp.Column):
         name = column.name.lower()
@@ -2549,13 +2565,15 @@ def _find_required_business_concept_artifacts(
             r"\b(?:same|selected)\b[^.\n]{0,80}\b(?:event|history)?\s*occurrence\b",
             "selected occurrence",
             r"\b(?:ndcindex|previcn|icn|authorizationid)\b|"
-            r"\{\{[^}]*(?:index|occurrence|event|icn|ingredientndc|(?:original|selected|prior)[^}]*claimid)[^}]*\}\}|"
+            r"\{\{[^}]*(?:index|occurrence|event|icn|ingredientndc|:\$\d|(?:original|selected|prior)[^}]*claimid)[^}]*\}\}|"
             r"\bclaimid\b\s+as\s+(?:selected[a-z0-9_]*claimid|"
             r"[a-z_][a-z0-9_]+selected[a-z0-9_]*claimid)\b|"
             r"\[\[[^]]+\]\]",
         ),
     )
-    normalized_sql = sql.lower()
+    # Stored production QueryText may quote runtime placeholders.
+    unquoted_sql = _normalize_quoted_runtime_placeholders(sql)
+    normalized_sql = unquoted_sql.lower()
     where_match = re.search(
         r"\bwhere\b(?P<where>.*?)(?:\bgroup\s+by\b|\border\s+by\b|\bhaving\b|$)",
         normalized_sql,
@@ -3416,10 +3434,25 @@ def _find_required_business_concept_artifacts(
                 "by resolved MemberId"
             )
 
+    sql_table_refs = [match.group(1) for match in _SQL_TABLE_RE.finditer(sql)]
+    configuration_list_only = bool(sql_table_refs) and all(
+        _table_ref_matches(ref, "hrx.dbo.ndcparameters") for ref in sql_table_refs
+    )
+    value_set_result = bool(
+        re.search(r"\brequired result shape:\s*value_set\b", business_meaning, re.IGNORECASE)
+    )
+    projection_match = re.search(
+        r"\bselect\b(?P<projection>.*?)\bfrom\b", normalized_sql, re.IGNORECASE | re.DOTALL
+    )
+    projection_sql = projection_match.group("projection") if projection_match else ""
+
     for requirement_pattern, label, sql_pattern in requirements:
         if not re.search(requirement_pattern, business_meaning, re.IGNORECASE):
             continue
 
+        if label == "provider scope" and configuration_list_only:
+            # A configuration list has no provider column; the rule compares downstream.
+            continue
         if uses_historical_tcns and label in {"form type", "reversal status"}:
             # The collection-contract validator reports these together with the
             # other required history guarantees, avoiding partial or duplicate errors.
@@ -3435,6 +3468,11 @@ def _find_required_business_concept_artifacts(
                 is_prescriber_npi_runtime(name)
                 for name in re.findall(r"\{\{([^}]+)\}\}", where_sql)
             )
+        if label == "provider scope" and not has_concept and value_set_result:
+            # Returning the provider set lets downstream logic test the current provider.
+            has_concept = bool(re.search(
+                r"\b(?:provid|providerid|provider_npi|pharmacynpi)\b", projection_sql
+            ))
         consumer_owns_concept = bool(
             consumer_contract
             and label in {"quantity", "days supply"}
@@ -3832,7 +3870,7 @@ def _find_required_business_concept_artifacts(
         and re.search(r"\b(?:current|incoming|submitted)\b", business_meaning, re.IGNORECASE)
     )
     if drug_override_exclusion:
-        exclusion_sql = re.sub(r"[\[\]]", "", sql)
+        exclusion_sql = re.sub(r"[\[\]]", "", unquoted_sql)
         match_patterns = (
             (
                 "NDCKey",
@@ -3850,9 +3888,19 @@ def _find_required_business_concept_artifacts(
                 r"\{\{[^}]*(?:hic3|therapeuticclass)[^}]*\}\}",
             ),
         )
+        # When the meaning names specific drug identifiers, require only those.
+        named_patterns = {
+            "NDCKey": r"\bndc(?:key)?\b",
+            "GCN_SeqNo": r"\bgcn",
+            "HIC3": r"\bhic3\b|\btherapeutic\s+class\b",
+        }
+        named = [
+            (label, pattern) for label, pattern in match_patterns
+            if re.search(named_patterns[label], business_meaning, re.IGNORECASE)
+        ]
         identifier_matches = [
             (label, re.search(pattern, exclusion_sql, re.IGNORECASE))
-            for label, pattern in match_patterns
+            for label, pattern in (named or match_patterns)
         ]
         missing_identifiers = [
             label for label, match in identifier_matches if match is None
@@ -3870,7 +3918,7 @@ def _find_required_business_concept_artifacts(
             alternatives_sql = exclusion_sql[
                 ordered_matches[0].start():ordered_matches[-1].end()
             ]
-            if len(re.findall(r"\bOR\b", alternatives_sql, re.IGNORECASE)) < 2:
+            if len(re.findall(r"\bOR\b", alternatives_sql, re.IGNORECASE)) < len(identifier_matches) - 1:
                 artifacts.append(
                     "DrugOverrides exclusion identifiers are not combined as NDC/GCN/HIC3 alternatives"
                 )
@@ -3898,7 +3946,7 @@ def _find_required_business_concept_artifacts(
         and re.search(r"\boverride\b", business_meaning, re.IGNORECASE)
     )
     if active_drug_override_lookup:
-        override_sql = re.sub(r"[\[\]]", "", sql)
+        override_sql = re.sub(r"[\[\]]", "", unquoted_sql)
         dos = r"\{\{[^}]*dateofservice[^}]*\}\}"
         override_window = (
             rf"(?:{dos}\s+BETWEEN\s+(?:[a-z_][a-z0-9_]*\.)?effdate\s+AND\s+"
@@ -3923,7 +3971,7 @@ def _find_required_business_concept_artifacts(
         )
     )
     if date_sensitive_parameter:
-        effective_sql = re.sub(r"[\[\]]", "", sql)
+        effective_sql = re.sub(r"[\[\]]", "", unquoted_sql)
         runtime_date = (
             r"(?:\{\{[^}]*(?:date|timestamp)[^}]*\}\}|"
             r"CONVERT\s*\(\s*date\s*,\s*GETDATE\s*\(\s*\)\s*\)|"
@@ -3944,10 +3992,26 @@ def _find_required_business_concept_artifacts(
             rf"{start_bound}\s*<=\s*{runtime_date}\s+AND\s+"
             rf"{end_bound}\s*>=\s*{runtime_date})"
         )
+        # A runtime-built name (placeholder) counts only when the task names the parameters.
+        name_filters = [
+            "".join(match) for match in re.findall(
+                r"\bparameter_name\s*=\s*(?:'([^']*)'|(\{\{[^}]*\}\}))",
+                re.sub(r"[\[\]]", "", sql),
+                re.IGNORECASE,
+            )
+        ]
+        undated_parameter = configuration_list_only and bool(name_filters) and all(
+            _UNDATED_NDC_PARAMETER_RE.match(name)
+            or (
+                re.fullmatch(r"\{\{[^}]*\}\}", name)
+                and _UNDATED_NDC_PARAMETER_RE.search(business_meaning)
+            )
+            for name in name_filters
+        )
         parameter_aliases = aliases_by_table.get("ndcparameters", set())
-        if not has_dos_window(parameter_aliases, {"effdate"}, {"enddate"}) and not re.search(
-            effective_window, effective_sql, re.IGNORECASE
-        ):
+        if not undated_parameter and not has_dos_window(
+            parameter_aliases, {"effdate"}, {"enddate"}
+        ) and not re.search(effective_window, effective_sql, re.IGNORECASE):
             artifacts.append(
                 "date-sensitive NDCParameters lookup is missing its EFFDATE/ENDDATE evaluation window"
             )
@@ -3982,18 +4046,16 @@ def _find_required_business_concept_artifacts(
     )
     if ncpdp_reject_master_validation:
         table_names = {
-            canonical
-            for match in _SQL_TABLE_RE.finditer(sql)
-            if (canonical := _canonical_table_ref(match.group(1)))
+            _normalize_table_ref(match.group(1)) for match in _SQL_TABLE_RE.finditer(sql)
         }
-        if "hrx.dbo.ncpdp_reject_codes" not in table_names:
+        extra_tables = sorted(
+            table for table in table_names
+            if not _table_ref_matches(table, "hrx.dbo.ncpdp_reject_codes")
+        )
+        if len(extra_tables) == len(table_names):
             artifacts.append(
                 "submitted NCPDP reject validation is missing NCPDP_Reject_Codes"
             )
-        extra_tables = sorted(
-            table for table in table_names
-            if table != "hrx.dbo.ncpdp_reject_codes"
-        )
         if extra_tables:
             artifacts.append(
                 "submitted NCPDP reject validation re-queries transaction/history data: "
@@ -4009,11 +4071,15 @@ def _find_required_business_concept_artifacts(
             artifacts.append(
                 "NCPDP reject master lookup does not return reject_code values"
             )
-        reject_scope = (
+        indexed_reject_scope = (
             r"\breject_code\s*=\s*'?\{\{[^}]*cobotherpayments:\$0\.otherpayerrejectcds:\$1"
             r"\.otherpayerrejectcd_472_6e\}\}"
+        )
+        reject_scope = (
+            indexed_reject_scope
             if is_indexed_payer_reject_step(business_meaning)
-            else r"\breject_code\s+in\s*\(\s*\[\[[^]]*submitted[^]]*reject[^]]*codes?[^]]*\]\]\s*\)"
+            else indexed_reject_scope + "|"
+            r"\breject_code\s+in\s*\(\s*\[\[[^]]*submitted[^]]*reject[^]]*codes?[^]]*\]\]\s*\)"
         )
         if not re.search(reject_scope, normalized_sql):
             artifacts.append(
@@ -4041,13 +4107,11 @@ def _find_required_business_concept_artifacts(
     ))
     if reject_code_list:
         table_names = {
-            canonical
-            for match in _SQL_TABLE_RE.finditer(sql)
-            if (canonical := _canonical_table_ref(match.group(1)))
+            _normalize_table_ref(match.group(1)) for match in _SQL_TABLE_RE.finditer(sql)
         }
         extra_tables = sorted(
             table for table in table_names
-            if table != "hrx.dbo.ndcparameters"
+            if not _table_ref_matches(table, "hrx.dbo.ndcparameters")
         )
         if extra_tables:
             artifacts.append(
@@ -4133,7 +4197,7 @@ def _find_required_business_concept_artifacts(
     if same_candidate_eo:
         eo_sources = [
             match for match in _SQL_TABLE_RE.finditer(sql)
-            if _canonical_table_ref(match.group(1)) == "inmemory.dbo.eo_history"
+            if _table_ref_matches(match.group(1), "inmemory.dbo.eo_history")
         ]
         missing_eo_scope = []
         eo_scope_patterns = (
@@ -4164,7 +4228,7 @@ def _find_required_business_concept_artifacts(
                 r"\bit_cnt\b\s*>\s*0\b",
             ),
         )
-        eo_sql = re.sub(r"[\[\]]", "", sql)
+        eo_sql = re.sub(r"[\[\]]", "", unquoted_sql)
         for label, pattern in eo_scope_patterns:
             if not re.search(pattern, eo_sql, re.IGNORECASE):
                 missing_eo_scope.append(label)
@@ -4263,6 +4327,18 @@ def _find_deterministic_selection_artifacts(
     aggregate_query = bool(
         re.search(r"\b(?:COUNT|SUM|MIN|MAX|AVG)\s*\(", sql, re.IGNORECASE)
     )
+    # "Oldest allowed date"/"allowed oldest-script age" name a computed limit,
+    # and "first matching" means any match; neither selects an ordered row.
+    business_meaning = re.sub(
+        r"\b(?:earliest|oldest|latest|newest|most\s+recent)\s+"
+        r"(?:allowed|allowable|permitted|acceptable|possible)\b|"
+        r"\b(?:allowed|allowable|permitted|acceptable|maximum)\s+"
+        r"(?:earliest|oldest|latest|newest)\b|"
+        r"\bfirst\s+match(?:ing|ed)?\b",
+        " ",
+        business_meaning,
+        flags=re.IGNORECASE,
+    )
     ascending_selection = bool(re.search(
         r"\b(?:earliest|oldest)\b|"
         r"\b(?:initial|first)\b[^.\n]{0,80}"
@@ -4338,6 +4414,13 @@ def _find_deterministic_selection_artifacts(
 
 
 def _find_output_shape_artifacts(sql: str, business_meaning: str) -> list[str]:
+    # The analyzer's generic retrieval instruction does not request a specific shape.
+    business_meaning = re.sub(
+        r"\breturn only the required external value or values\b",
+        " ",
+        business_meaning,
+        flags=re.IGNORECASE,
+    )
     asks_for_values = re.search(
         r"\breturn(?:s|ing)?\b[^.\n]{0,160}\b(?:values?|identifiers?|codes?|"
         r"columns?|records?|details?|rate-code\s+values?|indicator-code\s+values?|"
@@ -4437,6 +4520,16 @@ def _canonical_ast_table(table: exp.Table) -> str | None:
     return ".".join(parts)
 
 
+def _resolve_ast_table(table: exp.Table, ddl_tables: set[str]) -> str | None:
+    """Return the 3-part name; a partial name must match exactly one DDL table."""
+    canonical = _canonical_ast_table(table)
+    if canonical:
+        return canonical
+    suffix = "." + ".".join(str(part).strip("[]").lower() for part in (table.db, table.name) if part)
+    matches = [name for name in ddl_tables if name.endswith(suffix)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _table_has_nolock(table: exp.Table) -> bool:
     return any(
         isinstance(item, exp.Var) and item.name.upper() == "NOLOCK"
@@ -4446,10 +4539,11 @@ def _table_has_nolock(table: exp.Table) -> bool:
 
 
 def _table_source(table: exp.Table, ddl_context: str) -> str:
-    canonical = _canonical_ast_table(table)
+    ddl_tables = _extract_ddl_table_names(ddl_context)
+    canonical = _resolve_ast_table(table, ddl_tables)
     if canonical and canonical.startswith("inmemory."):
         return "INMEMORY"
-    if canonical in _extract_ddl_table_names(ddl_context):
+    if canonical in ddl_tables:
         return "PHYSICAL"
     return "UNKNOWN"
 
@@ -4778,8 +4872,9 @@ def _find_invalid_sql_artifacts(
     if nested_selects:
         artifacts.extend(_find_ungrounded_subqueries(statement))
 
+    ddl_tables = _extract_ddl_table_names(ddl_context)
     unique_tables = {
-        canonical for table in tables if (canonical := _canonical_ast_table(table))
+        canonical for table in tables if (canonical := _resolve_ast_table(table, ddl_tables))
     }
     if len(unique_tables) > 1:
         outer_tables = [

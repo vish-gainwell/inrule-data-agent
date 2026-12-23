@@ -104,7 +104,8 @@ def test_evaluate_bypasses_fit_for_unbound_output_template():
     assess.assert_not_called()
 
 
-def test_evaluate_preserves_procedure_fit_assessment():
+def test_evaluate_skips_procedure_input_without_fit_assessment():
+    # Fit validation always rejects a procedure call (no DDL), so the model calls are skipped.
     sql = "EXECUTE HRX.dbo.CheckApprovedHistory @MemberId = '{{:MemberId}}'"
     step = Step(
         step_number=1,
@@ -112,9 +113,9 @@ def test_evaluate_preserves_procedure_fit_assessment():
         requires_data_query=True,
         input_data_query={"query_text": sql},
     )
-    with patch("inrules_data_agent.fit_assessment.assess_fit", return_value=None) as assess:
+    with patch("inrules_data_agent.fit_assessment.assess_fit") as assess:
         assert evaluate_input_data_query(step, step.business_meaning) is None
-    assess.assert_called_once_with(step.business_meaning, sql, "IL")
+    assess.assert_not_called()
 
 
 def test_assess_fit_returns_fit_verdict():
@@ -486,3 +487,125 @@ def test_input_fit_validates_the_bound_prescriber_role(column, runtime):
     assert assessor.called == (runtime == "{{PrescriberNpi}}")
     if assessor.called:
         assert "{{PrescriberNpi}}" in assessor.call_args.args[1]
+
+
+# Mechanical repair of stored queries: missing NOLOCK (edit 7528) and NDCParameters DOS window (edit 7717).
+from pathlib import Path
+
+from inrules_data_agent.fit_assessment import _add_parameter_dos_window, _repair_stored_query
+
+_SCHEMA = Path(__file__).resolve().parents[1] / "src" / "inrules_data_agent" / "schema"
+DIAG_DDL = (_SCHEMA / "IPA.dbo.DiagCode.sql").read_text(encoding="utf-8")
+PARAM_DDL = (_SCHEMA / "HRX.dbo.NDCParameters.sql").read_text(encoding="utf-8")
+FIT = {"verdict": "FIT", "reason": "Matches.", "missing_params": []}
+PARTIAL = {"verdict": "PARTIAL_FIT", "reason": "Missing DOS window.", "missing_params": ["DOS window"]}
+EDIT_7528_TASK = (
+    "ATOMIC DATA RETRIEVAL OBJECTIVE:\nLocate the approved external source for UNRESOLVED:ipa.diagcode "
+    "validity count supplied by existing DataQuery DiagcodeIcdversionTermdate_429 / DiagCodeIsValid. "
+    "Return only the required external value or values; do not evaluate the final business condition. "
+    "Required result shape: count.\n\nCURRENT BUSINESS FACT CONSTRAINTS AND REQUESTED OUTPUT:\n"
+    "For the current submitted Diagnosis Code (424-DO) occurrence, no valid diagnosis-code row exists on "
+    "the configured diagnosis-code source where codeid equals the submitted diagnosis code, IcdVersion "
+    "equals 0, and ClaimRequest.DateOfService is between the row effdate and termdate."
+)
+EDIT_7528_DQ = {
+    "query_text": "select {{:output}} from DiagCode where codeid = '{{:Diagcode}}' and IcdVersion = "
+                  "'{{:Icdversion}}' and '{{:Dateofservice}}' between effdate and termdate",
+    "query_params": {":output": "count(*)",
+                     ":Diagcode": "{{ClaimTransaction.ClaimDetail.ClinicalSeg.DiagCodes:$.diagCode_424_DO}}",
+                     ":Icdversion": "0", ":Dateofservice": "{{DateOfService}}"},
+    "return_vals": ["DiagCodeIsValid"],
+}
+EDIT_7717_TASK = (
+    "ATOMIC DATA RETRIEVAL OBJECTIVE:\nReuse/modify the existing NdcparametersBy_19 / "
+    "DataQuery_IncarcerationRestriction lookup to return a string dataset of distinct parameter_value "
+    'values from HRX.dbo.NDCParameters where parameter_name = "INCARCERATION_RESTRICTION" and '
+    "ClaimRequest.DateOfService is within the parameter effective date and end date range. Return only "
+    "the active incarceration restriction value(s). Required result shape: value_set.\n\n"
+    "CURRENT BUSINESS FACT CONSTRAINTS AND REQUESTED OUTPUT:\nThe member's RestrictionId matches an "
+    'active HRX NDCParameters value for parameter_name = "INCARCERATION_RESTRICTION".'
+)
+EDIT_7717_DQ = {
+    "query_text": "select {{:output}} from NDCParameters (nolock) where (PARAMETER_NAME = '{{:ParameterName}}')",
+    "query_params": {":output": "distinct PARAMETER_VALUE", ":ParameterName": "INCARCERATION_RESTRICTION"},
+    "return_vals": ["IncarcerationRestriction"],
+}
+
+
+def _evaluate(dq, task, ddl, verdicts):
+    step = Step(step_number=1, business_meaning=task, requires_data_query=True, input_data_query=dq)
+    with (
+        patch("inrules_data_agent.fit_assessment.assess_fit", side_effect=verdicts) as assess,
+        patch("inrules_data_agent.fit_assessment.select_ddls", return_value=[ddl]),
+        patch("inrules_data_agent.fit_assessment.augment_query", return_value=None) as augment,
+    ):
+        return evaluate_input_data_query(step, task), assess, augment
+
+
+def test_fit_query_missing_nolock_is_repaired_in_code():
+    result, assess, augment = _evaluate(EDIT_7528_DQ, EDIT_7528_TASK, DIAG_DDL, [FIT, FIT])
+
+    assert result["reuse_decision"] == "REUSE_INPUT_DATAQUERY_AUGMENTED"
+    assert result["data_query"]["query_text"] == EDIT_7528_DQ["query_text"].replace(
+        "from DiagCode where", "from DiagCode WITH (NOLOCK) where")
+    assert result["data_query"]["query_params"] == EDIT_7528_DQ["query_params"]
+    assert result["fit_assessment"]["original_query"] == EDIT_7528_DQ["query_text"]
+    assert assess.call_count == 2
+    augment.assert_not_called()
+
+
+def test_partial_fit_parameter_missing_window_is_repaired_before_model_rewrite():
+    result, assess, augment = _evaluate(EDIT_7717_DQ, EDIT_7717_TASK, PARAM_DDL, [PARTIAL, FIT])
+
+    assert result["reuse_decision"] == "REUSE_INPUT_DATAQUERY_AUGMENTED"
+    assert result["data_query"]["query_text"] == (
+        "select {{:output}} from NDCParameters (nolock) where (PARAMETER_NAME = '{{:ParameterName}}') "
+        "and '{{:fcDateOfService}}' between EFFDATE and ENDDATE"
+    )
+    assert result["data_query"]["query_params"][":fcDateOfService"] == "{{DateOfService}}"
+    assert result["validation_status"] == "VALIDATED"
+    augment.assert_not_called()
+
+
+def test_repaired_query_must_still_be_a_full_fit():
+    result, assess, augment = _evaluate(EDIT_7717_DQ, EDIT_7717_TASK, PARAM_DDL, [PARTIAL, PARTIAL])
+
+    assert result is None
+    augment.assert_called_once()
+
+
+def test_repair_refuses_when_any_gap_is_not_mechanical():
+    with patch("inrules_data_agent.fit_assessment._validate_fit_sql", return_value=(
+        "DRAFT_REQUIRES_REVIEW",
+        ["physical table DiagCode must use NOLOCK", "required business concept 'GCN' is absent from the SQL"],
+    )), patch("inrules_data_agent.fit_assessment.select_ddls", return_value=[DIAG_DDL]):
+        assert _repair_stored_query(
+            EDIT_7528_DQ["query_text"], EDIT_7528_DQ["query_params"], EDIT_7528_TASK, "IL") is None
+
+
+@pytest.mark.parametrize("text, params, expected", [
+    ("select x from NDCParameters (nolock) where a = 1 or b = 2",
+     {":D": "{{DateOfService}}"},
+     ("select x from NDCParameters (nolock) where (a = 1 or b = 2) and '{{:D}}' between EFFDATE and ENDDATE",
+      {":D": "{{DateOfService}}"})),
+    ("select x from NDCParameters (nolock) order by x",
+     {},
+     ("select x from NDCParameters (nolock) where '{{:fcDateOfService}}' between EFFDATE and ENDDATE order by x",
+      {":fcDateOfService": "{{DateOfService}}"})),
+    ("select x from NDCParameters p (nolock) join claim c (nolock) on c.id = p.PARAM_ID", {}, None),
+])
+def test_parameter_dos_window_placement(text, params, expected):
+    assert _add_parameter_dos_window(text, params) == expected
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("select a from DiagCode d where d.x = 1", "select a from DiagCode d WITH (NOLOCK) where d.x = 1"),
+    ("select a from IPA.dbo.DiagCode as d where d.x = 1",
+     "select a from IPA.dbo.DiagCode as d WITH (NOLOCK) where d.x = 1"),
+    ("select a from DiagCode", "select a from DiagCode WITH (NOLOCK)"),
+])
+def test_nolock_repair_places_hint_after_alias(text, expected):
+    with patch("inrules_data_agent.fit_assessment._validate_fit_sql", return_value=(
+        "DRAFT_REQUIRES_REVIEW", ["physical table DiagCode must use NOLOCK"],
+    )), patch("inrules_data_agent.fit_assessment.select_ddls", return_value=[DIAG_DDL]):
+        assert _repair_stored_query(text, {}, "Return the diagnosis code.", "IL") == (expected, {})

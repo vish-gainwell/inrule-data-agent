@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 from openai import OpenAI
+from sqlglot import exp
 from openai.providers import bedrock
 
 from .generator.generate import (
@@ -218,7 +219,9 @@ def evaluate_input_data_query(
         fields if isinstance(fields, list) else None,
         extras.get("consumer_contract") or extras.get("expression"),
     )
-    if _parse_generated_select(sql) is None or lookup_grounding_issue(
+    parsed = _parse_generated_select(sql)
+    # A procedure call has no DDL to validate against, so it can never be reused.
+    if parsed is None or isinstance(parsed, exp.Execute) or lookup_grounding_issue(
         sql, business_meaning, return_fields, supporting_context=supporting_context,
     ):
         return None
@@ -229,7 +232,7 @@ def evaluate_input_data_query(
     original_query = query_text
 
     if fit["verdict"] == "FIT":
-        return _build_result(
+        result = _build_result(
             reuse_decision="REUSE_INPUT_DATAQUERY",
             query_text=query_text,
             fit_assessment=fit,
@@ -240,6 +243,34 @@ def evaluate_input_data_query(
             supporting_context=supporting_context,
             jurisdiction=jurisdiction,
         )
+        if result is not None:
+            return result
+
+    # Repair mechanical gaps in code first; the repaired query must still be a full FIT.
+    if fit["verdict"] in ("FIT", "PARTIAL_FIT"):
+        repaired = _repair_stored_query(query_text, query_params, business_meaning, jurisdiction)
+        if repaired is not None:
+            repaired_text, repaired_params = repaired
+            repaired_fit = assess_fit(
+                business_meaning, expand_query_contract(repaired_text, repaired_params) or repaired_text,
+                jurisdiction,
+            )
+            if repaired_fit is not None and repaired_fit["verdict"] == "FIT":
+                repaired_dq = dict(input_dq) if isinstance(input_dq, dict) else {}
+                repaired_dq["query_params"] = repaired_params
+                result = _build_result(
+                    reuse_decision="REUSE_INPUT_DATAQUERY_AUGMENTED",
+                    query_text=repaired_text,
+                    fit_assessment=repaired_fit,
+                    original_query=original_query,
+                    input_dq=repaired_dq,
+                    business_meaning=business_meaning,
+                    expected_return_fields=return_fields,
+                    supporting_context=supporting_context,
+                    jurisdiction=jurisdiction,
+                )
+                if result is not None:
+                    return result
 
     if fit["verdict"] == "PARTIAL_FIT":
         ddl_statements = select_ddls(business_meaning, jurisdiction=jurisdiction)
@@ -307,6 +338,69 @@ def _validate_fit_sql(
     if not invalid_artifacts:
         return "VALIDATED", []
     return "DRAFT_REQUIRES_REVIEW", invalid_artifacts
+
+
+_NOLOCK_GAP_RE = re.compile(r"physical table (\w+) must use NOLOCK")
+_PARAMETER_WINDOW_GAP = (
+    "date-sensitive NDCParameters lookup is missing its EFFDATE/ENDDATE evaluation window"
+)
+_ALIAS_STOP_WORDS = r"(?:WHERE|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|ON|GROUP|ORDER|WITH)\b"
+
+
+def _repair_stored_query(
+    query_text: str, query_params: dict, business_meaning: str, jurisdiction: str,
+) -> tuple[str, dict] | None:
+    """Fix a stored query whose only validation gaps are a missing NOLOCK or NDCParameters DOS window."""
+    sql = expand_query_contract(query_text, query_params)
+    if sql is None:
+        return None
+    ddl_context = "\n".join(select_ddls(business_meaning, jurisdiction=jurisdiction) or [])
+    _, warnings = _validate_fit_sql(sql, business_meaning, ddl_context)
+    if not warnings:
+        return None
+    text, params = query_text, dict(query_params)
+    for warning in warnings:
+        nolock = _NOLOCK_GAP_RE.fullmatch(warning)
+        if nolock:
+            # T-SQL puts the table hint after the optional alias.
+            text, count = re.subn(
+                rf"(\b(?:FROM|JOIN)\s+(?:\[?\w+\]?\s*\.\s*){{0,2}}\[?{re.escape(nolock.group(1))}\]?)"
+                rf"(\s+(?:AS\s+)?(?!{_ALIAS_STOP_WORDS})[A-Za-z_]\w*)?",
+                r"\1\2 WITH (NOLOCK)",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if count == 0:
+                return None
+        elif warning == _PARAMETER_WINDOW_GAP:
+            windowed = _add_parameter_dos_window(text, params)
+            if windowed is None:
+                return None
+            text, params = windowed
+        else:
+            return None
+    return text, params
+
+
+def _add_parameter_dos_window(text: str, params: dict) -> tuple[str, dict] | None:
+    """Add the DOS EFFDATE/ENDDATE window to a single-table NDCParameters query."""
+    if len(re.findall(r"\bFROM\b", text, re.IGNORECASE)) != 1 or re.search(
+        r"\bJOIN\b", text, re.IGNORECASE
+    ):
+        return None
+    slot = next(
+        (name for name, value in params.items() if value == "{{DateOfService}}"),
+        ":fcDateOfService",
+    )
+    params = {**params, slot: "{{DateOfService}}"}
+    window = f"'{{{{:{slot.lstrip(':')}}}}}' between EFFDATE and ENDDATE"
+    clause_end = r"(?=\s+(?:GROUP|ORDER)\s+BY\b|\s*$)"
+    where = re.search(rf"\bWHERE\b\s*(?P<cond>.+?){clause_end}", text, re.IGNORECASE | re.DOTALL)
+    if where is None:
+        return re.sub(clause_end, f" where {window}", text, count=1, flags=re.IGNORECASE), params
+    cond = where.group("cond")
+    cond = f"({cond})" if re.search(r"\bOR\b", cond, re.IGNORECASE) else cond
+    return f"{text[:where.start()]}where {cond} and {window}{text[where.end():]}", params
 
 
 def _deserialize_query_params(raw: Any) -> dict:
